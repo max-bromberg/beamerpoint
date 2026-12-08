@@ -27,9 +27,12 @@ page can be rendered with exactly a chosen subset of its painting operators.
 
 Converted: fills and strokes in DeviceGray/RGB/CMYK (or ICC/Cal equivalents)
 with constant opacity and normal blending, unclipped or under rectangular
-clips (fills are clipped geometrically).  Kept as pictures: shadings,
-images, forms that are transparency groups with group alpha/knockout, paths
-with soft masks (shadows) or blend modes, pattern fills, paths under
+clips (fills are clipped geometrically).  Axial/radial shadings (`sh` and
+shading-pattern fills) and paths under luminosity soft masks made of solid
+paths and shadings become gradient fills or colour bands (gradients.py).
+Kept as pictures: other shadings and soft masks, images, forms that are
+transparency groups with group alpha/knockout, paths with blend modes,
+tiling-pattern fills, paths under
 non-rectangular clips they cross, strokes cut by a clip, fills whose winding
 PowerPoint could not reproduce, and paths repeated on most pages (theme
 chrome).
@@ -444,6 +447,9 @@ class State:
         self.tc = self.tw = self.tl = self.ts = 0.0
         self.tz = 100.0
         self.tr = 0
+        self.fill_pat = None            # (pattern name, Resources, base ctm)
+        self.smask_info = None          # luminosity soft mask: dict(G, S, BC, TR, ctm)
+        self.base = ctm                 # pattern space of the current stream
 
     def copy(self):
         s = State.__new__(State)
@@ -518,6 +524,8 @@ class PathItem(Item):
         self.dash = ([abs(v) * st.scale() for v in st.dash[0]], st.dash[1] * st.scale())
         self.clips = st.clips
         self.smask, self.blend = st.smask, st.blend
+        self.fill_pat = st.fill_pat if fill else None
+        self.smask_info = st.smask_info
         self.polys = [flatten(s) for s in subpaths]
         pts = [p for poly in self.polys for p in poly]
         geom = bbox_of(pts) if pts else (0, 0, 0, 0)
@@ -690,7 +698,7 @@ def run_stream(sid, st, streams, items, page_bbox, active):
             elif op in ("g", "G", "rg", "RG", "k", "K"):
                 cs = {"g": "DeviceGray", "rg": "DeviceRGB", "k": "DeviceCMYK"}[op.lower()]
                 if op.islower():
-                    st.fill_cs, st.fill = cs, to_rgb(cs, a)
+                    st.fill_cs, st.fill, st.fill_pat = cs, to_rgb(cs, a), None
                 else:
                     st.stroke_cs, st.stroke = cs, to_rgb(cs, a)
             elif op in ("cs", "CS"):
@@ -702,7 +710,7 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                 init = {"DeviceGray": (0.0, 0.0, 0.0), "DeviceRGB": (0.0, 0.0, 0.0),
                         "DeviceCMYK": (0.0, 0.0, 0.0)}.get(cs)
                 if op == "cs":
-                    st.fill_cs, st.fill = cs, init
+                    st.fill_cs, st.fill, st.fill_pat = cs, init, None
                 else:
                     st.stroke_cs, st.stroke = cs, init
             elif op in ("sc", "scn"):
@@ -710,6 +718,8 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                 pat = [v for v in a if isinstance(v, Name)]
                 st.fpat = ((res_id(res.get("Pattern", pat[0])), tuple(a[:-1]))
                            if pat else None)
+                st.fill_pat = ((a[-1], res, st.base) if st.fill_cs == "Pattern" and a
+                               and isinstance(a[-1], Name) and len(a) == 1 else None)
             elif op in ("SC", "SCN"):
                 st.stroke = (to_rgb(st.stroke_cs, a)
                              if not any(isinstance(v, Name) for v in a) else None)
@@ -724,7 +734,14 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                 if "ca" in gs:
                     st.ca = float(gs["ca"])
                 if "SMask" in gs:
-                    st.smask = not (isinstance(gs["SMask"], str) and gs["SMask"] == "None")
+                    sm = res.deref(gs["SMask"])
+                    st.smask = not (isinstance(sm, str) and sm == "None")
+                    st.smask_info = None
+                    if isinstance(sm, dict):
+                        g = sm.get("G")
+                        st.smask_info = dict(G=g.num if isinstance(g, Ref) else None,
+                                             S=sm.get("S"), BC=sm.get("BC"),
+                                             TR=res.deref(sm.get("TR")), ctm=st.ctm)
                 if "BM" in gs:
                     bm = gs["BM"]
                     bm = bm[0] if isinstance(bm, list) and bm else bm
@@ -789,6 +806,7 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                             it = PathItem(idx, subs, fill, stroke, eo, st, page_bbox)
                             it.stream = sid
                             it.ident = path_ident(op, subs, st)
+                            it.res = res
                             items.append(it)
                 if pending_clip:
                     add_clip(st, [sp for sp in path if sp["segs"]], pending_clip == "W*")
@@ -796,7 +814,8 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                 path, sub = [], None
             elif op == "sh":
                 keep("shading", clip_bbox(), idx,
-                     ("sh", res_id(res.get("Shading", a[0])), state_ident(st)))
+                     ("sh", res_id(res.get("Shading", a[0])), state_ident(st)),
+                     res=res, sh_name=a[0], ctm=st.ctm, smask_info=st.smask_info, ext=0.0)
             elif op == "Do":
                 xo = res.get("XObject", a[0]) or {}
                 if xo.get("Subtype") == "Image":
@@ -875,7 +894,8 @@ def add_clip(st, subs, evenodd):
     if polys:
         b = bbox_of([p for poly in polys for p in poly])
         rect = len(subs) == 1 and is_axis_rect(subs[0])
-        st.clips = st.clips + [dict(bbox=b, rect=rect, polys=polys, evenodd=evenodd, sig=sig)]
+        st.clips = st.clips + [dict(bbox=b, rect=rect, polys=polys, evenodd=evenodd, sig=sig,
+                                    subs=subs)]
     else:
         st.clips = st.clips + [dict(bbox=(0, 0, 0, 0), rect=True, polys=[], evenodd=False,
                                     sig=sig)]
@@ -911,6 +931,7 @@ def run_form(sid, idx, xo, st, streams, items, page_bbox, active):
     cst = st.copy()
     mat = tuple(float(v) for v in xo.get("Matrix", [1, 0, 0, 1, 0, 0]))
     cst.ctm = mul(mat, st.ctm)
+    cst.base = cst.ctm
     bb = [float(v) for v in xo.get("BBox", [0, 0, 0, 0])]
     box = dict(start=apply(cst.ctm, bb[0], bb[1]),
                segs=[("l", apply(cst.ctm, bb[2], bb[1])), ("l", apply(cst.ctm, bb[2], bb[3])),
@@ -1106,6 +1127,36 @@ def repeated_paths(pages, min_share=0.5, min_pages=3):
     return {sig for sig, c in count.items() if c >= need}
 
 
+def needs_paint(it):
+    """Shadings, shading-pattern fills and soft-masked paths: gradients.py."""
+    return it.kind == "shading" or (it.kind == "path" and not it.empty and (
+        it.fill_pat is not None or it.smask))
+
+
+def native_paint(it, page):
+    """Set it.pieces (regions + fills, see gradients.py) or return why the
+    item stays in a picture.  A converted item's box shrinks to its pieces."""
+    from . import gradients
+    what = ("shading" if it.kind == "shading" else "soft mask" if it.smask
+            else "pattern fill")
+    r = page.rect
+    try:
+        pieces = gradients.analyse(it, page, (r.x0, r.y0, r.x1, r.y1))
+    except gradients.Unsupported as e:
+        return f"{what} ({e})"
+    except (ValueError, TypeError, KeyError, IndexError, ZeroDivisionError, AttributeError) as e:
+        return f"{what} (error: {type(e).__name__})"
+    it.pieces = pieces
+    box = None
+    for region, _ in pieces:
+        if not region.geom.is_empty:
+            box = union(box, region.geom.bounds)
+    if box is None:
+        return "empty"
+    it.bbox = intersect(it.bbox, box) or box
+    return None
+
+
 def _one_stream(page):
     """Merge a page's content streams into one (ops are addressed by offset)."""
     doc = page.parent
@@ -1115,25 +1166,28 @@ def _one_stream(page):
         page.set_contents(xrefs[0])
 
 
-def _decide(items, repeated, under=None):
+def _decide(items, repeated, under=None, page=None):
     """Mark convertible paths (it.convert) and give kept items a reason (it.why).
 
     under: None for the layered model (painting order is reproduced exactly,
     so nothing blocks a conversion), or a function (path, [kept items painted
     later]) -> bool for the single-background model, where a path painted
     under a kept item must stay in the background too.
+    page: needed to convert shadings and soft masks (native_paint()).
     Returns {reason: count} for the kept items.
     """
     reasons = {}
     kept_after = []
     for it in reversed(items):
-        if it.kind != "path":
+        paint = page is not None and needs_paint(it)
+        if it.kind != "path" and not paint:
             why = it.kind
         elif it.sig in repeated:
             why = "repeated on many pages"
         else:
             it.reverse = None
-            why = eligible(it)
+            it.pieces = None
+            why = native_paint(it, page) if paint else eligible(it)
             if why is None and under is not None and under(it, kept_after):
                 why = "under background item"
         if why is None:
@@ -1169,7 +1223,7 @@ def strip_vectors(page, repeated=frozenset(), exact_overlap=True):
         return any(overlaps(it.bbox, b.bbox) and (fp is None or fp.touches(b, it.bbox))
                    for b in kept_after)
 
-    reasons = _decide(items, repeated, under)
+    reasons = _decide(items, repeated, under, page)
     rewrite(page, streams, [it for it in items if it.convert])
     return VectorPlan(page, items, reasons)
 
@@ -1234,14 +1288,14 @@ def plan_layers(page, repeated=frozenset()):
             return any(overlaps(it.bbox, b.bbox) and fp.touches(b, it.bbox)
                        for b in kept_after)
 
-        reasons = _decide(items, repeated, under)
+        reasons = _decide(items, repeated, under, page)
         pic, shp = Layer("picture"), Layer("shapes")
         for it in items:
             it.box = it.bbox
             (shp if it.convert else pic).items.append(it)
         layers = [l for l in (pic, shp) if l.items]
     else:
-        reasons = _decide(items, repeated)
+        reasons = _decide(items, repeated, page=page)
         plan_bg = _page_fill(items, page.rect)
         doc, pno = page.parent, page.number
         _tighten(page, streams, items)
@@ -1689,6 +1743,7 @@ class Shape:
         self.fill, self.stroke = fill, stroke
         self.geom, self.adj, self.line = geom, adj, line
         self.name = name
+        self.fill_xml = None        # fill element overriding the item's colour
 
 
 def emu(v, k):
@@ -1727,7 +1782,8 @@ def shape_xml(sh, k, sid):
              E("a:xfrm", xf, E("a:off", {"x": off[0], "y": off[1]}),
                E("a:ext", {"cx": ext[0], "cy": ext[1]})),
              geom,
-             fill_el(it.fill_rgb if sh.fill else None, it.ca),
+             sh.fill_xml if sh.fill_xml is not None
+             else fill_el(it.fill_rgb if sh.fill else None, it.ca),
              line_el(it, k, sh.stroke))
     el.append(sppr)
     return el, (off[0], off[1], off[0] + ext[0], off[1] + ext[1])
@@ -1896,8 +1952,16 @@ def split_disjoint(it):
     return out
 
 
-def shapes_for(it):
+def shapes_for(it, gradients="native"):
     """Native shapes for one converted item (usually one)."""
+    if getattr(it, "pieces", None) is not None:      # shading / soft mask
+        from . import gradients as gr
+        out = []
+        for spec in gr.shape_specs(it.pieces, gradients):
+            sh = Shape(it, spec.kind, spec.box, True, False, geom=spec.geom, name=spec.name)
+            sh.fill_xml = spec.fill_xml
+            out.append(sh)
+        return out
     parts = split_disjoint(it)
     if len(parts) > 1:
         return [sh for p in parts for sh in shapes_for(p)]
@@ -1946,7 +2010,7 @@ def shapes_for(it):
     return out
 
 
-def add_vector_shapes(slide, plan, k, after=None, group=True, items=None):
+def add_vector_shapes(slide, plan, k, after=None, group=True, items=None, gradients="native"):
     """Add the plan's shapes to the slide, directly above `after`.
 
     k: slide points per PDF point.  `after` is the background picture's
@@ -1954,20 +2018,24 @@ def add_vector_shapes(slide, plan, k, after=None, group=True, items=None):
     z-order).  items: the converted items to add (default: all of the
     plan's).  Shapes keep PDF painting order; shapes whose bounding boxes
     touch (within CLUSTER_GAP pt) form one group, so a whole diagram or plot
-    moves as one.  Returns the number of native shapes added.
+    moves as one.  gradients: see insert_shapes().
+    Returns the number of native shapes added.
     """
     tree = slide.shapes._spTree
     if after is None:
         after = next((s for s in slide.shapes if s.name == "Slide graphics"), None)
     anchor = after._element if after is not None else tree[1]   # after grpSpPr
     return insert_shapes(tree, anchor, plan.converted if items is None else items, k,
-                         group)[0]
+                         group, gradients=gradients)[0]
 
 
-def insert_shapes(tree, anchor, items, k, group=True, gnum=None):
+def insert_shapes(tree, anchor, items, k, group=True, gnum=None, gradients="native"):
     """Insert native shapes for converted `items` into the slide's shape tree
     `tree`, right after element `anchor`, in painting order.  gnum: a
     one-element list numbering the "Graphic N" groups across calls.
+    gradients: "native" (axial shadings as <a:gradFill> where exact) or
+    "bands" (every shading as solid bands; see gradients.py).  A shading or
+    soft shadow drawn as several shapes forms a group of its own.
     Returns (shapes added, last element inserted or anchor)."""
     ids = [int(v) for v in tree.xpath(".//p:cNvPr/@id")] or [1]
     next_id = [max(ids) + 1]
@@ -1977,7 +2045,7 @@ def insert_shapes(tree, anchor, items, k, group=True, gnum=None):
         next_id[0] += 1
         return next_id[0] - 1
 
-    shapes = [shapes_for(it) for it in items]
+    shapes = [shapes_for(it, gradients) for it in items]
     # clusters by bbox proximity (union-find)
     n = len(items)
     parent = list(range(n))
@@ -2009,9 +2077,13 @@ def insert_shapes(tree, anchor, items, k, group=True, gnum=None):
         a = 0
         while a < len(members):
             run = arrow_run(items, members, a) if group else 1
-            part = [shape_xml(sh, k, new_id()) for i in members[a:a + run]
-                    for sh in shapes[i]]
-            count += len(part)
+            part = []
+            for i in members[a:a + run]:
+                own = [shape_xml(sh, k, new_id()) for sh in shapes[i]]
+                count += len(own)
+                if len(own) > 1 and getattr(items[i], "pieces", None):
+                    own = [(group_el(own, new_id(), shapes[i][0].name), group_box(own))]
+                part += own
             if run > 1 and len(part) > 1:
                 g = group_el(part, new_id(), "Arrow")
                 els.append((g, group_box(part)))
@@ -2041,7 +2113,8 @@ def arrow_run(items, members, a):
     differ from TikZ's.
     """
     line = items[members[a]]
-    if (len(line.subpaths) != 1 or line.subpaths[0]["closed"] or not line.do_stroke
+    if (line.kind != "path" or getattr(line, "pieces", None) is not None
+            or len(line.subpaths) != 1 or line.subpaths[0]["closed"] or not line.do_stroke
             or line.do_fill):
         return 1
     sp = line.subpaths[0]
@@ -2051,6 +2124,8 @@ def arrow_run(items, members, a):
         if b != members[a] + run:
             break
         tip = items[b]
+        if tip.kind != "path" or getattr(tip, "pieces", None) is not None:
+            break
         x0, y0, x1, y1 = tip.geom
         size = max(x1 - x0, y1 - y0)
         colour = tip.fill_rgb if tip.do_fill else tip.stroke_rgb

@@ -369,13 +369,14 @@ def _poly(pts):
 class Shading:
     """An axial/radial shading converted to an SVG gradient description."""
 
-    def __init__(self, ctx, sh, res):
+    def __init__(self, ctx, sh, res, bbox_ok=False):
         self.ctx = ctx
         st = sh.get("ShadingType")
         if st not in (2, 3):
             raise Unsupported(f"ShadingType {st}")
-        if "BBox" in sh:
+        if "BBox" in sh and not bbox_ok:
             raise Unsupported("shading BBox")
+        self.bbox = [float(v) for v in ctx.deref(sh["BBox"])] if "BBox" in sh else None
         self.type = st
         self.coords = [float(v) for v in ctx.deref(sh["Coords"])]
         dom = ctx.deref(sh.get("Domain", [0, 1]))
@@ -410,6 +411,22 @@ class Shading:
             self.ctx.sampled(fn)
         elif t != 2:
             raise Unsupported(f"FunctionType {t}")
+
+    def piecewise_linear(self):
+        """Is the colour a piecewise-linear function of t (before the colour
+        space conversion)?  Exponential functions with N = 1, stitching of
+        such, and sampled functions of order 1 are."""
+        def lin(fn):
+            fn = self.ctx.deref(fn)
+            if isinstance(fn, list):
+                return all(lin(f) for f in fn)
+            t = fn.get("FunctionType")
+            if t == 2:
+                return float(fn.get("N", 1)) == 1
+            if t == 3:
+                return all(lin(f) for f in self.ctx.deref(fn["Functions"]))
+            return t == 0 and int(fn.get("Order", 1)) == 1
+        return lin(self.fn)
 
     def breakpoints(self):
         """Parameter values (in Domain) where the function may have kinks."""

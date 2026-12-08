@@ -1,0 +1,88 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+% Shadings beyond TikZ's defaults: angled and non-extended axial shadings,
+% shading opacity, shading patterns, nested radials, non-linear functions
+% and fadings (soft masks made of shadings).  The raw PDF shadings sit in
+% form XObjects made with \pdfxform, so their resources are their own.
+\usepackage[T1]{fontenc}
+\usepackage{helvet}
+\usepackage{tikz}
+\usetikzlibrary{fadings}
+\setbeamertemplate{navigation symbols}{}
+
+% shading objects: red -> blue along x from 40 to 120 (of a 160 x 40 box)
+\immediate\pdfobj{<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [40 0 120 0]
+  /Function << /FunctionType 2 /Domain [0 1] /C0 [0.9 0.2 0.1] /C1 [0.1 0.3 0.8] /N 1 >>
+  /Extend [false false] >>}\edef\shNoExt{\the\pdflastobj}
+\immediate\pdfobj{<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [40 0 120 0]
+  /Function << /FunctionType 2 /Domain [0 1] /C0 [0.9 0.2 0.1] /C1 [0.1 0.3 0.8] /N 1 >>
+  /Extend [true false] >>}\edef\shExtStart{\the\pdflastobj}
+% diagonal axis, three-stop stitching function
+\immediate\pdfobj{<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 140 40]
+  /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.4] /Encode [0 1 0 1]
+    /Functions [ << /FunctionType 2 /Domain [0 1] /C0 [1 0.9 0.2] /C1 [0.2 0.6 0.3] /N 1 >>
+                 << /FunctionType 2 /Domain [0 1] /C0 [0.2 0.6 0.3] /C1 [0.1 0.1 0.4] /N 1 >> ] >>
+  /Extend [true true] >>}\edef\shDiag{\the\pdflastobj}
+% non-linear (N = 2): written as bands
+\immediate\pdfobj{<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 160 0]
+  /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 2 >>
+  /Extend [true true] >>}\edef\shPow{\the\pdflastobj}
+% concentric radial with a hole (r0 > 0, no extend)
+\immediate\pdfobj{<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [80 20 6 80 20 19]
+  /Function << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.2 0.3 0.6] /N 1 >>
+  /Extend [false false] >>}\edef\shRing{\the\pdflastobj}
+\immediate\pdfobj{<< /PatternType 2 /Shading \shDiag\space 0 R /Matrix [1 0 0 1 0 0] >>}
+\edef\patDiag{\the\pdflastobj}
+
+% \rawshading{resources}{content}: a 160 x 40 pt form painting PDF content
+\newcommand\rawshading[2]{%
+  \setbox0\hbox to 160bp{\vrule width 0pt height 40bp depth 0pt\pdfliteral{#2}\hss}%
+  \immediate\pdfxform resources{#1}0\pdfrefxform\pdflastxform}
+
+\begin{document}
+
+\begin{frame}{Raw PDF shadings}
+  \begin{tabular}{ll}
+    no extend, clip wider than the axis &
+    \rawshading{/Shading << /S \shNoExt\space 0 R >>}{q 0 0 160 40 re W n /S sh Q} \\[4pt]
+    extend at the start only &
+    \rawshading{/Shading << /S \shExtStart\space 0 R >>}{q 0 0 160 40 re W n /S sh Q} \\[4pt]
+    diagonal axis, rounded clip &
+    \rawshading{/Shading << /S \shDiag\space 0 R >>}{q 10 0 m 150 0 l 160 0 160 10 160 10 c
+      160 30 l 160 40 150 40 150 40 c 10 40 l 0 40 0 30 0 30 c 0 10 l 0 0 10 0 10 0 c h W n
+      /S sh Q} \\[4pt]
+    opacity 0.5 over a bar &
+    \rawshading{/Shading << /S \shNoExt\space 0 R >> /ExtGState << /G << /ca 0.5 >> >>}{q 0 0 0 rg
+      0 15 160 10 re f /G gs 0 0 160 40 re W n /S sh Q}
+  \end{tabular}
+\end{frame}
+
+\begin{frame}{Raw PDF shadings: patterns, functions, radials}
+  \begin{tabular}{ll}
+    shading pattern fill (ellipse) &
+    \rawshading{/Pattern << /P \patDiag\space 0 R >>}{q /Pattern cs /P scn 80 40 m 124 40 160 31
+      160 20 c 160 9 124 0 80 0 c 36 0 0 9 0 20 c 0 31 36 40 80 40 c f Q} \\[4pt]
+    gray, exponent N = 2 &
+    \rawshading{/Shading << /S \shPow\space 0 R >>}{q 0 0 160 40 re W n /S sh Q} \\[4pt]
+    radial ring (r0 > 0, no extend) &
+    \rawshading{/Shading << /S \shRing\space 0 R >>}{q 0 0 160 40 re W n /S sh Q}
+  \end{tabular}
+\end{frame}
+
+\begin{frame}{TikZ: angles, opacity, fadings}
+  \centering
+  \begin{tikzpicture}
+    \fill[yellow!40] (-0.5,-3.6) rectangle (11,0.9);
+    \shade[shading angle=30, left color=red!80, right color=blue!70]
+      (0,-1) rectangle (3,0.6);
+    \shade[shading angle=-60, top color=green!60!black, bottom color=white,
+      rounded corners=6pt] (3.6,-1) rectangle (6.6,0.6);
+    \shade[left color=orange, right color=violet, opacity=0.6]
+      (7.2,-1) rectangle (10.4,0.6);
+    \fill[blue!70!black, path fading=east] (0,-3.3) rectangle (3,-1.6);
+    \fill[red!70!black, path fading=north] (3.6,-3.3) rectangle (6.6,-1.6);
+    \shade[inner color=yellow, outer color=red!60!black, opacity=0.7]
+      (8.8,-2.45) ellipse (1.4 and 0.8);
+  \end{tikzpicture}
+\end{frame}
+
+\end{document}

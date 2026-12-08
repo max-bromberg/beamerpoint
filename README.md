@@ -46,8 +46,18 @@ Every PDF page becomes one slide:
   on the slide. `--no-layouts` keeps everything on the slides.
 - **Optional native shapes** (`--shapes`). Diagram and plot paths (boxes,
   arrows, lines, bars, heatmap cells, legends) become native, editable
-  PowerPoint shapes, grouped per figure. Anything that cannot be reproduced
-  exactly (shadings, soft shadows, strokes cut by a clip) becomes a small
+  PowerPoint shapes, grouped per figure. Shadings become native too: axial
+  shadings (TikZ `top color`/`left color` nodes, Beamer title and block bars)
+  are PowerPoint gradient fills with the PDF's stops, at any angle and with
+  their opacity; radial shadings (ball bullets, shaded circles) and other
+  functions become a group of solid bands, one per 8-bit colour step (exact
+  to 1/255 per channel, or to 0.01 pt in position where steps are finer than
+  that). Soft shadows and fadings (TikZ `blur shadow`, `drop shadow`,
+  `path fading`, Beamer `shadow=true` blocks) become translucent native
+  shapes built from their soft mask. `--gradients bands` draws every shading
+  as bands, for viewers whose gradient import is unreliable. Anything that
+  cannot be reproduced exactly (other soft masks, mesh shadings, strokes cut
+  by a clip) becomes a small
   cropped vector picture at its exact place in the stacking order, between
   the shapes painted before and after it, so fidelity does not drop and each
   shadow or gradient can be moved or deleted on its own. Raster images become
@@ -85,6 +95,9 @@ beamerpoint INPUT [-o OUTPUT.pptx] [options]
 conversion:
   --text {native,vector}  editable text boxes (default) or exact outlines
   --shapes                diagrams and plots as native editable shapes
+  --gradients {native,bands}
+                          with --shapes: shadings as gradient fills where exact
+                          (default) or always as solid colour bands
   --breaks {pdf,auto}     manual line breaks as in the PDF (default) or flowing
   --raster                200 dpi PNG instead of SVG graphics
   --no-links              do not convert links
@@ -124,7 +137,8 @@ from beamerpoint.svg import page_to_svg        # PDF page -> SVG with real gradi
 
 1. A copy of the PDF has all glyphs removed (display-math operators are kept).
    With `--shapes`, `shapes.py` interprets each page's painting operations,
-   decides which become native shapes, and splits the page into stacking
+   decides which become native shapes (`gradients.py` turns shadings and
+   soft masks into gradient fills or bands), and splits the page into stacking
    layers (native shapes, pictures of what is kept, raster images); each
    picture layer becomes a copy of the page that paints only its own
    operations.
@@ -148,7 +162,9 @@ from beamerpoint.svg import page_to_svg        # PDF page -> SVG with real gradi
 `tests/cases/` holds small decks for the features above: Computer Modern and
 serif fonts, 4:3, Unicode, math, Madrid/Berlin/Warsaw/metropolis themes,
 tables, code listings, overlays, TikZ, pgfplots, rotated text, xelatex with
-system fonts, every kind of link, shadings and soft shadows.
+system fonts, every kind of link, shadings and soft shadows, and raw PDF
+shadings (angled, non-extended, translucent, shading patterns, radial rings,
+non-linear functions) and TikZ fadings.
 
 ```bash
 python tests/run_tests.py              # all cases

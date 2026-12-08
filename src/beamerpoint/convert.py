@@ -687,7 +687,7 @@ def run_style(st):
     return (round(st["size"] * 2) / 2, st["face"], st["bold"], st["color"])
 
 
-def layered_graphics(doc, pages, k, raster=False):
+def layered_graphics(doc, pages, k, raster=False, gradients="native"):
     """Graphics as in --shapes mode (glyph outlines; stacking layers of native
     shapes, cropped pictures and images) for slides or slide layouts.
     pages: [(host, page number in doc)]. Returns [(native shapes, leftovers)]."""
@@ -710,13 +710,13 @@ def layered_graphics(doc, pages, k, raster=False):
         doc, lpages, zoom=RASTER_ZOOM if raster else FALLBACK_ZOOM, vector=not raster)))
     out = []
     for (host_, pno), plan in zip(pages, plans):
-        out.append(add_layers(host_, plan, pictures, k))
+        out.append(add_layers(host_, plan, pictures, k, gradients))
         if glyphs.get(pno):
             add_glyph_shapes(host_, glyphs[pno], k)
     return out
 
 
-def build_layouts(prs, plan, k, raster):
+def build_layouts(prs, plan, k, raster, gradients="native"):
     """One slide layout per chrome set, its chrome built exactly like slide
     graphics in --shapes mode (native shapes, cropped pictures only for what
     cannot be a shape, the background canvas as the layout background), plus
@@ -726,7 +726,7 @@ def build_layouts(prs, plan, k, raster):
     for L in plan.layouts:
         L.slide_layout = lay.new_layout(prs, L.name)
         hosts.append((L.slide_layout, L.rep))
-    results = layered_graphics(plan.chrome_doc, hosts, k, raster) if hosts else []
+    results = layered_graphics(plan.chrome_doc, hosts, k, raster, gradients) if hosts else []
     for L, (nshapes, leftovers) in zip(plan.layouts, results):
         host = lay._Host(L.slide_layout)
         groups = group_paragraphs(L.text_lines, L.balls) if L.text_lines else []
@@ -786,7 +786,7 @@ def layer_name(reasons, chrome=False):
     return "Graphics"
 
 
-def add_layers(slide, plan, pictures, k):
+def add_layers(slide, plan, pictures, k, gradients="native"):
     """Build the slide's graphics from a shapes.plan_layers() plan, bottom up.
 
     pictures: {isolated page number: (rect, svg, png) or None} from
@@ -808,7 +808,7 @@ def add_layers(slide, plan, pictures, k):
             *(max(0, min(255, round(c * 255))) for c in plan.background))
     for L in plan.layers:
         if L.kind == "shapes":
-            n, pos = vs.insert_shapes(tree, pos, L.items, k, gnum=gnum)
+            n, pos = vs.insert_shapes(tree, pos, L.items, k, gnum=gnum, gradients=gradients)
             count += n
             continue
         reasons = L.reasons()
@@ -851,7 +851,9 @@ def add_layers(slide, plan, pictures, k):
 
 
 def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
-            shapes=False, workdir=None, layouts=True):
+            shapes=False, workdir=None, layouts=True, gradients="native"):
+    if gradients not in ("native", "bands"):
+        raise ValueError("gradients must be 'native' or 'bands'")
     OPTIONS["breaks"] = breaks
     doc = pymupdf.open(src)
     pw, ph = doc[0].rect.width, doc[0].rect.height
@@ -892,7 +894,7 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
 
     tmp = Path(workdir or tempfile.mkdtemp())
     if chrome is not None:
-        plain = build_layouts(prs, chrome, k, raster)
+        plain = build_layouts(prs, chrome, k, raster, gradients)
         page_layout = [L.slide_layout if L else plain for L in chrome.page_layout]
     else:
         page_layout = [prs.slide_layouts[5]] * len(doc)       # "Title Only"
@@ -938,7 +940,7 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
         plan = plans[n]
         leftovers = None
         if plan is not None:
-            nshapes, leftovers = add_layers(slide, plan, pictures, kp)
+            nshapes, leftovers = add_layers(slide, plan, pictures, kp, gradients)
         else:
             png = tmp / f"bg-{n + 1:03d}.png"
             zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM

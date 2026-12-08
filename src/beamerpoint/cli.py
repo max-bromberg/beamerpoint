@@ -77,6 +77,11 @@ def main(argv=None):
     g.add_argument("--shapes", action="store_true",
                    help="turn diagrams and plots into native, editable shapes "
                         "(anything that cannot be matched exactly stays in the picture)")
+    g.add_argument("--gradients", choices=("native", "bands"), default="native",
+                   help="with --shapes: native: axial shadings become PowerPoint "
+                        "gradient fills where exact, others solid bands (default); "
+                        "bands: every shading as solid bands, one per 8-bit colour "
+                        "step (for viewers with unreliable gradient import)")
     g.add_argument("--breaks", choices=("pdf", "auto"), default="pdf",
                    help="pdf: manual line breaks where LaTeX broke lines, identical in "
                         "every viewer (default); auto: flowing paragraphs")
@@ -122,7 +127,8 @@ def main(argv=None):
         work.mkdir()
         prs, report = convert(str(pdf), str(out), text=a.text, raster=a.raster,
                               links=not a.no_links, breaks=a.breaks, shapes=a.shapes,
-                              layouts=not a.no_layouts, workdir=str(work))
+                              layouts=not a.no_layouts, workdir=str(work),
+                              gradients=a.gradients)
         print(f"wrote {out}: {len(prs.slides)} slides")
         if a.shapes:
             report_leftovers(report)

@@ -16,6 +16,7 @@ dependencies = [
     "python-pptx>=1.0",
     "lxml>=4.9",
     "pillow>=10",
+    "shapely>=2.0",
 ]
 
 [project.scripts]
