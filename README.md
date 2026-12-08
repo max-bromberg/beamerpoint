@@ -32,6 +32,18 @@ Every PDF page becomes one slide:
   and `\url` open the URL; Beamer's navigation symbols and `\Acrobatmenu`
   actions map to next/previous/first/last/last-viewed slide.
 - **Sections.** Beamer `\section`s become PowerPoint sections.
+- **Theme on slide layouts.** What the theme draws identically on many
+  frames (background, title bar, footline, logos, navigation bars, the
+  author/title text in the footline) moves to a slide layout ("Beamer
+  frame", "Beamer title page", ...), as native shapes where possible, so it
+  is edited once for the whole deck. Slides keep only their own content. The
+  slide number and the changing footline text (section name) become the
+  slide's slide-number and footer placeholders, and the layout's title and
+  body placeholders sit where Beamer puts the frame title and body, so a new
+  slide added in PowerPoint looks like a Beamer frame. Only drawing that can
+  move below all of a slide's content is moved, and every slide is checked
+  by rendering layout plus slide against the PDF page; anything else stays
+  on the slide. `--no-layouts` keeps everything on the slides.
 - **Optional native shapes** (`--shapes`). Diagram and plot paths (boxes,
   arrows, lines, bars, heatmap cells, legends) become native, editable
   PowerPoint shapes, grouped per figure. Anything that cannot be reproduced
@@ -76,6 +88,7 @@ conversion:
   --breaks {pdf,auto}     manual line breaks as in the PDF (default) or flowing
   --raster                200 dpi PNG instead of SVG graphics
   --no-links              do not convert links
+  --no-layouts            keep the theme decoration on every slide
 
 LaTeX (for .tex input):
   --engine {pdflatex,xelatex,lualatex}
@@ -123,7 +136,12 @@ from beamerpoint.svg import page_to_svg        # PDF page -> SVG with real gradi
 3. `convert.py` reads the text with PyMuPDF, groups lines into paragraphs,
    maps fonts, and writes text boxes, link hotspots, sections and the title
    placeholder with python-pptx.
-4. `check()` and `fidelity.py` verify the result.
+4. `layouts.py` identifies every painting operation by what it paints
+   (geometry, colours, clip, font, shading/image object) and finds those
+   drawn identically on many frames, groups pages by that chrome, removes it
+   from their slides (verified by rendering) and builds one slide layout per
+   group.
+5. `check()` and `fidelity.py` verify the result.
 
 ## Tests
 
@@ -151,6 +169,9 @@ Results go to `tests/out/summary.md`.
 - Text is mapped to Arial, Times New Roman or Courier New. Other system fonts
   used with xelatex/lualatex are approximated by these.
 - Videos and other multimedia annotations are not converted yet.
+- Themes whose navigation bars mark the current section or frame (Berlin's
+  mini-frames) can get one layout per section, because the marks are drawn
+  between pieces of the shared decoration.
 
 ## Acknowledgements
 
