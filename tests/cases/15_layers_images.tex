@@ -1,0 +1,38 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+% Stacking order with --shapes: shadings, soft shadows and raster images
+% painted between ordinary paths, and raster images with alpha, rotated,
+% mirrored, scaled and cropped (alpha_mark.png is generated test art).
+\usepackage[T1]{fontenc}
+\usepackage{helvet}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{shadows.blur}
+\setbeamertemplate{navigation symbols}{}
+
+\begin{document}
+
+\begin{frame}{Paths above and below kept items}
+\begin{tikzpicture}
+  \fill[blue!30] (0,0) rectangle (4,2);                 % under the shading
+  \shade[left color=red, right color=yellow] (1,0.5) rectangle (3,1.5);
+  \draw[very thick] (0.5,0.2) -- (3.5,1.8);              % over the shading
+  \node[draw, fill=white, blur shadow] at (6,1) {shadowed};
+  \draw[green!50!black, thick] (5,0.2) -- (7,1.8);       % over the shadow node
+  \node[inner sep=0] at (9.5,1) {\includegraphics[width=2cm]{alpha_mark.png}};
+  \fill[orange] (9.2,0.6) circle (0.25);                 % over the image
+  \fill[gray!40] (11.5,0) rectangle (13,2);              % under the image
+  \node[inner sep=0] at (12.25,1) {\includegraphics[width=1.2cm]{alpha_mark.png}};
+\end{tikzpicture}
+\end{frame}
+
+\begin{frame}{Raster images: rotated, mirrored, scaled, cropped}
+\includegraphics[width=2.2cm]{alpha_mark.png}\hfill
+\includegraphics[width=2.2cm,angle=30]{alpha_mark.png}\hfill
+\reflectbox{\includegraphics[width=2.2cm]{alpha_mark.png}}\hfill
+\scalebox{1}[-1]{\includegraphics[width=2.2cm]{alpha_mark.png}}\hfill
+\includegraphics[width=1.2cm,height=2cm]{alpha_mark.png}\hfill
+\includegraphics[width=2.2cm,trim=20 10 20 10,clip]{alpha_mark.png}\hfill
+\includegraphics[width=2.2cm,angle=-120]{video_snap.png}
+\end{frame}
+
+\end{document}
