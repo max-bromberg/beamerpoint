@@ -39,7 +39,8 @@ import re
 from lxml import etree
 from pptx.oxml.ns import qn
 
-__all__ = ["repeated_paths", "strip_vectors", "remaining_pdf", "add_vector_shapes", "VectorPlan"]
+__all__ = ["repeated_paths", "strip_vectors", "remaining_pdf", "add_vector_shapes", "VectorPlan",
+           "interpret", "rewrite", "suppressible"]
 
 EMU_PER_PT = 12700
 HAIRLINE = 0.25          # PDF width 0 means "thinnest line": use 0.25 pt
@@ -275,6 +276,9 @@ def mul(m, n):
             e * A + f * C + E, e * B + f * D + F)
 
 
+IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
 def apply(m, x, y):
     return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 
@@ -423,6 +427,12 @@ class State:
         self.miter = 10.0
         self.dash = ([], 0.0)
         self.clips = []                 # list of dict(bbox, rect, poly)
+        self.gs = ()                    # ExtGState dicts applied (identity)
+        self.fpat = self.spat = None    # pattern colour (identity)
+        self.font = None                # (font identity, size)
+        self.tc = self.tw = self.tl = self.ts = 0.0
+        self.tz = 100.0
+        self.tr = 0
 
     def copy(self):
         s = State.__new__(State)
@@ -475,6 +485,7 @@ class Item:
         self.op_index = op_index
         self.convert = False
         self.why = kind
+        self.ident = None         # exact identity of the operation (see op_ident)
 
 
 class PathItem(Item):
@@ -511,6 +522,56 @@ class PathItem(Item):
         self.sig = (tuple((round(x, 1), round(y, 1)) for x, y in pts), self.fill_rgb,
                     self.stroke_rgb, round(self.ca, 3), round(self.CA, 3), self.do_fill,
                     self.do_stroke, round(self.lw, 2))
+
+
+# ================================================================ identity
+def _r(v, nd=3):
+    return round(float(v), nd) + 0.0
+
+
+def res_id(obj):
+    """Identity of a resource: its object number, or its value if direct."""
+    if isinstance(obj, dict) and obj.get("__xref__") is not None:
+        return ("xref", obj["__xref__"])
+    return ("value", repr(obj))
+
+
+def ctm_ident(m):
+    # coordinates to 0.01 pt: the same theme element can come out 1e-4 pt
+    # apart through different matrix products; verification renders compare
+    return tuple(_r(v, 4) for v in m[:4]) + tuple(_r(v, 2) for v in m[4:])
+
+
+def state_ident(st):
+    """Everything in the graphics state that can change how an operation paints."""
+    return (ctm_ident(st.ctm), tuple(c["sig"] for c in st.clips),
+            st.fill_cs, st.fill, st.fpat, st.stroke_cs, st.stroke, st.spat,
+            _r(st.ca), _r(st.CA), st.smask, st.blend, st.gs, _r(st.lw, 4), st.cap,
+            st.join, _r(st.miter), (tuple(_r(v) for v in st.dash[0]), _r(st.dash[1])))
+
+
+def path_geom(subs):
+    return tuple((tuple(_r(v, 2) for v in sp["start"]),
+                  tuple((sg[0],) + tuple(_r(v, 2) for p in sg[1:] for v in p)
+                        for sg in sp["segs"]), sp["closed"]) for sp in subs)
+
+
+def path_ident(op, subs, st):
+    return ("path", op, path_geom(subs), state_ident(st))
+
+
+def text_box(tm, st, raw, operands):
+    """Generous device bbox of a text-showing operation (no font metrics:
+    every byte is taken as up to 1.5 em wide; kerning can only shift left)."""
+    size = st.font[1] if st.font else 12.0
+    n = sum(len(v) for v in operands if isinstance(v, (bytes, bytearray)))
+    for v in operands:
+        if isinstance(v, list):
+            n += sum(len(x) for x in v if isinstance(x, (bytes, bytearray)))
+    width = max(1, n) * 1.5 * size * st.tz / 100 + abs(st.tc) * n + abs(st.tw) * n
+    m = mul(tm, st.ctm)
+    pts = [apply(m, x, y) for x in (-size, width + size) for y in (-size, 1.5 * size)]
+    return bbox_of(pts)
 
 
 # ============================================================= interpreter
@@ -569,11 +630,19 @@ def run_stream(sid, st, streams, items, page_bbox, active):
             b = intersect(b, c["bbox"]) if b else None
         return b
 
-    def keep(kind, bbox, idx):
+    def keep(kind, bbox, idx, ident=None):
         if bbox is not None:
             it = Item(kind, bbox, idx)
             it.stream = sid
+            it.ident = ident
             items.append(it)
+
+    tm = tlm = None                 # text (line) matrix; None: not known exactly
+
+    def td(tx, ty):
+        nonlocal tm, tlm
+        tlm = mul((1.0, 0.0, 0.0, 1.0, tx, ty), tlm) if tlm is not None else None
+        tm = tlm
 
     def new_sub(p):
         nonlocal sub
@@ -583,7 +652,7 @@ def run_stream(sid, st, streams, items, page_bbox, active):
     def pt(x, y):
         return apply(st.ctm, x, y)
 
-    for idx, (op, a, s, e, _) in enumerate(stream.ops):
+    for idx, (op, a, s, e, os_) in enumerate(stream.ops):
         try:
             if op == "q":
                 stack.append(st.copy())
@@ -610,6 +679,10 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                     st.stroke_cs, st.stroke = cs, to_rgb(cs, a)
             elif op in ("cs", "CS"):
                 cs = colorspace(res, a[0])
+                if op == "cs":
+                    st.fpat = None
+                else:
+                    st.spat = None
                 init = {"DeviceGray": (0.0, 0.0, 0.0), "DeviceRGB": (0.0, 0.0, 0.0),
                         "DeviceCMYK": (0.0, 0.0, 0.0)}.get(cs)
                 if op == "cs":
@@ -618,11 +691,18 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                     st.stroke_cs, st.stroke = cs, init
             elif op in ("sc", "scn"):
                 st.fill = to_rgb(st.fill_cs, a) if not any(isinstance(v, Name) for v in a) else None
+                pat = [v for v in a if isinstance(v, Name)]
+                st.fpat = ((res_id(res.get("Pattern", pat[0])), tuple(a[:-1]))
+                           if pat else None)
             elif op in ("SC", "SCN"):
                 st.stroke = (to_rgb(st.stroke_cs, a)
                              if not any(isinstance(v, Name) for v in a) else None)
+                pat = [v for v in a if isinstance(v, Name)]
+                st.spat = ((res_id(res.get("Pattern", pat[0])), tuple(a[:-1]))
+                           if pat else None)
             elif op == "gs":
                 gs = res.get("ExtGState", a[0]) or {}
+                st.gs = st.gs + (res_id(gs),)
                 if "CA" in gs:
                     st.CA = float(gs["CA"])
                 if "ca" in gs:
@@ -692,19 +772,22 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                         else:
                             it = PathItem(idx, subs, fill, stroke, eo, st, page_bbox)
                             it.stream = sid
+                            it.ident = path_ident(op, subs, st)
                             items.append(it)
                 if pending_clip:
                     add_clip(st, [sp for sp in path if sp["segs"]], pending_clip == "W*")
                 pending_clip = None
                 path, sub = [], None
             elif op == "sh":
-                keep("shading", clip_bbox(), idx)
+                keep("shading", clip_bbox(), idx,
+                     ("sh", res_id(res.get("Shading", a[0])), state_ident(st)))
             elif op == "Do":
                 xo = res.get("XObject", a[0]) or {}
                 if xo.get("Subtype") == "Image":
                     corners = [pt(0, 0), pt(1, 0), pt(0, 1), pt(1, 1)]
                     b = clip_bbox()
-                    keep("image", intersect(bbox_of(corners), b) if b else None, idx)
+                    keep("image", intersect(bbox_of(corners), b) if b else None, idx,
+                         ("image", res_id(xo), state_ident(st)))
                 elif inlinable(xo, st, active):
                     run_form(sid, idx, xo, st, streams, items, page_bbox, active)
                 else:
@@ -714,17 +797,57 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                     corners = [apply(m, bb[0], bb[1]), apply(m, bb[2], bb[1]),
                                apply(m, bb[0], bb[3]), apply(m, bb[2], bb[3])]
                     b = clip_bbox()
-                    keep("form", intersect(bbox_of(corners), b) if b else None, idx)
+                    keep("form", intersect(bbox_of(corners), b) if b else None, idx,
+                         ("form", res_id(xo), state_ident(st)))
             elif op == "BI":
                 corners = [pt(0, 0), pt(1, 0), pt(0, 1), pt(1, 1)]
                 b = clip_bbox()
-                keep("image", intersect(bbox_of(corners), b) if b else None, idx)
+                keep("image", intersect(bbox_of(corners), b) if b else None, idx,
+                     ("BI", stream.data[s:e], state_ident(st)))
             elif op == "BT":
                 in_text = True
+                tm = tlm = IDENTITY
             elif op == "ET":
                 in_text = False
+                tm = tlm = None
+            elif op == "Tf":
+                st.font = (res_id(res.get("Font", a[0])), _r(a[1], 4))
+            elif op in ("Tc", "Tw", "Tz", "TL", "Ts"):
+                setattr(st, op.lower(), float(a[0]))
+            elif op == "Tr":
+                st.tr = int(a[0])
+            elif op == "Td":
+                td(a[0], a[1])
+            elif op == "TD":
+                st.tl = -a[1]
+                td(a[0], a[1])
+            elif op == "Tm":
+                tm = tlm = tuple(float(v) for v in a)
+            elif op == "T*":
+                td(0.0, -st.tl)
             elif op in ("Tj", "TJ", "'", '"'):
-                keep("text", clip_bbox(), idx)     # not expected on a bare page
+                if op == '"':
+                    st.tw, st.tc = float(a[0]), float(a[1])
+                if op in ("'", '"'):
+                    td(0.0, -st.tl)
+                if st.tr == 3:
+                    pass                            # invisible: paints nothing
+                elif tm is None:
+                    keep("text", clip_bbox(), idx)
+                    if items and items[-1].op_index == idx and items[-1].stream == sid:
+                        items[-1].tr = st.tr
+                else:
+                    b = clip_bbox()
+                    box = text_box(tm, st, stream.data[os_:e], a)
+                    ident = ("text", op, repr(a), st.font, ctm_ident(tm),
+                             _r(st.tc), _r(st.tw), _r(st.tz), _r(st.ts), st.tr,
+                             state_ident(st))
+                    keep("text", intersect(box, b) if b else None, idx, ident)
+                    if items and items[-1].op_index == idx and items[-1].stream == sid:
+                        items[-1].tr = st.tr
+                        if st.tr >= 4:              # text clip: never moved
+                            items[-1].ident = None
+                tm = None                           # advanced by unknown glyph widths
         except (IndexError, TypeError, ValueError, KeyError, ZeroDivisionError):
             # malformed operands: be safe, everything so far stays in the picture
             keep("unparsed", page_bbox, idx)
@@ -732,12 +855,14 @@ def run_stream(sid, st, streams, items, page_bbox, active):
 
 def add_clip(st, subs, evenodd):
     polys = [flatten(sp) for sp in subs]
+    sig = (path_geom(subs), evenodd)
     if polys:
         b = bbox_of([p for poly in polys for p in poly])
         rect = len(subs) == 1 and is_axis_rect(subs[0])
-        st.clips = st.clips + [dict(bbox=b, rect=rect, polys=polys, evenodd=evenodd)]
+        st.clips = st.clips + [dict(bbox=b, rect=rect, polys=polys, evenodd=evenodd, sig=sig)]
     else:
-        st.clips = st.clips + [dict(bbox=(0, 0, 0, 0), rect=True, polys=[], evenodd=False)]
+        st.clips = st.clips + [dict(bbox=(0, 0, 0, 0), rect=True, polys=[], evenodd=False,
+                                    sig=sig)]
 
 
 def inlinable(xo, st, active):
@@ -1009,10 +1134,30 @@ def apply_edits(data, edits):
     return b"".join(out)
 
 
-def rewrite(page, streams, converted):
-    """Replace converted painting operators by `n`.
+def suppress_edit(stream, it):
+    """(start, end, replacement) that keeps item `it` from painting, leaving
+    every other effect of the operation (clips, text position) intact."""
+    _, _, s, e, os_ = stream.ops[it.op_index]
+    if it.kind in ("path", "text-path"):
+        return s, e, b" n "                      # end path; a pending clip applies
+    if it.kind == "text":                         # invisible text keeps the advance
+        tr = getattr(it, "tr", 0)
+        return os_, e, b" %d Tr %s %d Tr " % (7 if tr >= 4 else 3, stream.data[os_:e], tr)
+    if it.kind in ("shading", "image", "form"):
+        return os_, e, b" "
+    raise ValueError(f"cannot suppress a {it.kind!r} item")
 
-    A form XObject that holds converted paths is copied (it may be used
+
+def suppressible(it):
+    return it.kind in ("path", "text-path", "text", "shading", "image", "form")
+
+
+def rewrite(page, streams, converted):
+    """Stop the given items (converted paths, or any suppressible() items)
+    from painting: path painting operators become `n`, text becomes
+    invisible, shadings and XObjects are dropped.
+
+    A form XObject that holds such items is copied (it may be used
     elsewhere), the copy is edited, and its caller is pointed at the copy
     under a new resource name.  Adding a name to a shared resource
     dictionary does not affect anybody else.
@@ -1020,8 +1165,7 @@ def rewrite(page, streams, converted):
     doc = page.parent
     edits = {}
     for it in converted:
-        _, _, s, e, _ = streams[it.stream].ops[it.op_index]
-        edits.setdefault(it.stream, []).append((s, e, b" n "))
+        edits.setdefault(it.stream, []).append(suppress_edit(streams[it.stream], it))
     need = set(edits)
     for sid in list(need):
         while sid:
@@ -1045,13 +1189,28 @@ def rewrite(page, streams, converted):
             owner = stream.res.xref
             if sid and owner == stream.xref:
                 owner = target                  # resources live in the form copy
-            doc.xref_set_key(owner, f"Resources/XObject/{name}", f"{x} 0 R")
+            set_xobject(doc, owner, name, x)
         if sid:
             name = f"PPTXv{target}"
             pending.setdefault(stream.parent, []).append((name, target))
             _, _, s, e, os_ = streams[stream.parent].ops[stream.call]
             edits.setdefault(stream.parent, []).append(
                 (os_, e, f" /{name} Do ".encode()))
+
+
+def set_xobject(doc, owner, name, xref):
+    """Add /name -> xref to the XObject resources of object `owner`, following
+    indirect /Resources and /XObject dictionaries."""
+    t, v = doc.xref_get_key(owner, "Resources")
+    if t == "xref":
+        owner, path = int(v.split()[0]), "XObject"
+    else:
+        path = "Resources/XObject"
+    t, v = doc.xref_get_key(owner, path)
+    if t == "xref":
+        doc.xref_set_key(int(v.split()[0]), name, f"{xref} 0 R")
+    else:
+        doc.xref_set_key(owner, f"{path}/{name}", f"{xref} 0 R")
 
 
 class Footprints:

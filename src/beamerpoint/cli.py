@@ -60,6 +60,9 @@ def main(argv=None):
                    help="embed slide graphics as a 200 dpi PNG instead of SVG")
     g.add_argument("--no-links", action="store_true",
                    help="do not turn PDF links into click actions")
+    g.add_argument("--no-layouts", action="store_true",
+                   help="keep the theme's repeated decoration (background, title bar, "
+                        "footline, logos) on every slide instead of on slide layouts")
     g = ap.add_argument_group("LaTeX (for .tex input)")
     g.add_argument("--engine", choices=("pdflatex", "xelatex", "lualatex"),
                    default="pdflatex")
@@ -95,7 +98,7 @@ def main(argv=None):
         work.mkdir()
         prs, report = convert(str(pdf), str(out), text=a.text, raster=a.raster,
                               links=not a.no_links, breaks=a.breaks, shapes=a.shapes,
-                              workdir=str(work))
+                              layouts=not a.no_layouts, workdir=str(work))
         print(f"wrote {out}: {len(prs.slides)} slides")
 
         problems = [] if a.no_check else check(prs, report)

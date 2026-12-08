@@ -431,19 +431,24 @@ def wrap_width(group):
 
 
 # --------------------------------------------------------------- pptx output
+def add_svg_blip(pic_el, owner_part, svg_bytes):
+    """Attach an SVG version to a picture (PowerPoint's svgBlip extension)."""
+    package = owner_part.package
+    part = Part(package.next_partname("/ppt/media/graphics%d.svg"), "image/svg+xml",
+                package, svg_bytes)
+    rid = owner_part.relate_to(part, RT.IMAGE)
+    blip = pic_el.find(".//" + qn("a:blip"))
+    ext = etree.SubElement(etree.SubElement(blip, qn("a:extLst")), qn("a:ext"), uri=SVG_EXT)
+    etree.SubElement(ext, f"{{{SVG_NS}}}svgBlip",
+                     nsmap={"asvg": SVG_NS}).set(qn("r:embed"), rid)
+
+
 def add_background(slide, png_path, svg_bytes, idx, w, h, descr):
     pic = slide.shapes.add_picture(str(png_path), 0, 0, w, h)
     pic.name = "Slide graphics"
     pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPr")).set("descr", descr)
     if svg_bytes is not None:
-        part = Part(PackURI(f"/ppt/media/graphics{idx}.svg"), "image/svg+xml",
-                    slide.part.package, svg_bytes)
-        rid = slide.part.relate_to(part, RT.IMAGE)
-        blip = pic._element.find(".//" + qn("a:blip"))
-        ext = etree.SubElement(etree.SubElement(blip, qn("a:extLst")), qn("a:ext"),
-                               uri=SVG_EXT)
-        etree.SubElement(ext, f"{{{SVG_NS}}}svgBlip",
-                         nsmap={"asvg": SVG_NS}).set(qn("r:embed"), rid)
+        add_svg_blip(pic._element, slide.part, svg_bytes)
     # Lock it so clicks and drags while editing text do not move it.
     nv = pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPicPr"))
     locks = nv.find(qn("a:picLocks"))
@@ -685,8 +690,50 @@ def find_title(groups, page_h):
     return max(cands, key=lambda g: (g[0]["size"], -g[0]["bbox"][1])) if cands else None
 
 
+def run_style(st):
+    return (round(st["size"] * 2) / 2, st["face"], st["bold"], st["color"])
+
+
+def build_layouts(prs, plan, k, pw, ph, tmp, raster, slide_w, slide_h):
+    """One slide layout per chrome set: native shapes for every path shapes.py
+    can reproduce exactly, a picture (SVG + PNG) for the rest, theme text
+    boxes; plus a plain layout without chrome. Returns the plain layout."""
+    from . import layouts as lay
+    from . import shapes as vs
+    stats = []
+    for L in plan.layouts:
+        layout = lay.new_layout(prs, L.name)
+        L.slide_layout = layout
+        page = plan.chrome_doc[L.rep]
+        vplan = vs.strip_vectors(page)
+        left = [it for it in vplan.items if not it.convert and it.why != "empty"]
+        pic = None
+        if left:                                  # what cannot be a native shape
+            png = tmp / f"layout-{L.rep + 1:03d}.png"
+            zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
+            page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True).save(png)
+            svg = None if raster else pages_to_svg(plan.chrome_doc, pages=[L.rep],
+                                                   workers=1)[0]
+            pic = lay.add_layout_picture(layout, png, svg, slide_w, slide_h, add_svg_blip)
+        bg = lay.background_fill(vplan, page.rect)
+        if bg is not None:                        # background canvas
+            lay.set_background(layout, bg)
+        tree = layout.shapes._spTree
+        anchor = pic if pic is not None else tree[1]
+        n_shapes = vs.add_vector_shapes(layout, vplan, k,
+                                        after=type("A", (), {"_element": anchor})())
+        groups = group_paragraphs(L.text_lines, L.balls) if L.text_lines else []
+        host = lay._Host(layout)
+        for g in groups:
+            place_group(host, g, k)
+        L.stats = dict(items=len(L.keys), shapes=n_shapes,
+                       picture=Counter(it.why for it in left), text=len(L.text_lines))
+        stats.append(L.stats)
+    return lay.new_layout(prs, "Beamer plain")
+
+
 def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
-            shapes=False, workdir=None):
+            shapes=False, workdir=None, layouts=True):
     OPTIONS["breaks"] = breaks
     doc = pymupdf.open(src)
     pw, ph = doc[0].rect.width, doc[0].rect.height
@@ -703,6 +750,20 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             strip_text(p)                       # ... except display-math symbols
     if shapes and text != "native":
         raise ValueError("--shapes needs --text native")
+    chrome = None
+    if layouts:                                 # theme chrome -> slide layouts
+        from . import layouts as lay
+        saved = bare.tobytes()
+        try:
+            chrome = lay.find_chrome(bare)
+        except Exception as e:                  # safety net: keep chrome on the slides
+            print(f"warning: theme layouts skipped ({type(e).__name__}: {e})")
+            bare = pymupdf.open("pdf", saved)
+    page_lines = [read_page(p) if text == "native" else ([], []) for p in doc]
+    if chrome is not None and text == "native":
+        lay.text_chrome(chrome, [pl[0] for pl in page_lines], ph)
+        for L in chrome.layouts:
+            L.balls = page_lines[L.rep][1]
     if shapes:
         from . import shapes as vs
         repeated = vs.repeated_paths(bare)      # theme chrome stays in the picture
@@ -712,11 +773,20 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
     meta = doc.metadata or {}
     prs.core_properties.title = meta.get("title") or Path(src).stem
     prs.core_properties.author = meta.get("author") or ""
-    layout = prs.slide_layouts[5]               # "Title Only"
     report = []
 
     tmp = Path(workdir or tempfile.mkdtemp())
-    slides = [prs.slides.add_slide(layout) for _ in doc]
+    if chrome is not None:
+        plain = build_layouts(prs, chrome, k, pw, ph, tmp, raster, slide_w, slide_h)
+        page_layout = [L.slide_layout if L else plain for L in chrome.page_layout]
+    else:
+        page_layout = [prs.slide_layouts[5]] * len(doc)       # "Title Only"
+    slides = [prs.slides.add_slide(page_layout[n]) for n in range(len(doc))]
+    for slide in slides:                        # body placeholders stay on layouts
+        for shp in list(slide.placeholders):
+            if shp.placeholder_format.idx != 0:
+                shp._element.getparent().remove(shp._element)
+    layout_info = {}
     descr = ("Slide graphics: theme, diagrams and plots" if text == "native"
              else "Slide content as vector graphics")
     # Graphics layer: strip what becomes native shapes, then export each page
@@ -732,7 +802,8 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
         plan = plans[n]
         png = tmp / f"bg-{n + 1:03d}.png"
         zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
-        bare[n].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).save(png)
+        on_layout = chrome is not None and chrome.page_layout[n] is not None
+        bare[n].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=on_layout).save(png)
         svg_bytes = svgs[n]
         add_background(slide, png, svg_bytes, n + 1, slide_w, slide_h, descr)
         if plan is not None:                    # native shapes over the picture
@@ -754,14 +825,42 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
                                pdf_links=page_links(page)))
             continue
 
-        lines, balls = read_page(page)
-        groups = group_paragraphs(lines, balls)
+        lines, balls = page_lines[n]
+        mine = [l for l in lines if not l.get("layout")]     # the rest is on the layout
+        groups = group_paragraphs(mine, balls)
         title = find_title(groups, page.rect.height)
         ph_shape = slide.shapes.title
         boxes = [place_group(slide, g, kp, ph_shape if g is title else None)
                  for g in groups]
         if title is None:
             ph_shape._element.getparent().remove(ph_shape._element)
+        for g, box in zip(groups, boxes):
+            if len(g) == 1 and g[0].get("number"):
+                lay.make_placeholder(box, "sldNum", n)
+            elif len(g) == 1 and g[0].get("footer"):
+                lay.make_placeholder(box, "ftr")
+        if chrome is not None:
+            L = chrome.page_layout[n]
+            info = layout_info.setdefault(id(page_layout[n]), dict(titles=[], bodies=[]))
+            if title is not None:
+                info["titles"].append((ph_shape.left, ph_shape.top, ph_shape.width,
+                                       ph_shape.height,
+                                       run_style(span_style(title[0]["spans"][0]))))
+            info["bodies"] += [run_style(span_style(g[0]["spans"][0])) for g in groups
+                               if g is not title and g[0]["dir"] == HORIZONTAL
+                               and not g[0].get("number") and not g[0].get("footer")]
+            if L is not None and L.number_slot and "number" not in info:
+                num = next((g[0] for g in groups if g[0].get("number")), None)
+                if num is not None:
+                    b = next(b for g, b in zip(groups, boxes) if g[0] is num)
+                    info["number"] = (b.left + b.width, b.top, b.height,
+                                      run_style(span_style(num["spans"][0])))
+            if L is not None and L.footer_slot is not None and "footer" not in info:
+                b = next((b for g, b in zip(groups, boxes) if g[0].get("footer")), None)
+                if b is not None:
+                    g = next(g for g, bb in zip(groups, boxes) if bb is b)
+                    info["footer"] = (b.left + b.width // 2, b.top, b.height,
+                                      run_style(span_style(g[0]["spans"][0])))
         tree = slide.shapes._spTree             # hotspots above the text
         for el in [e for e in tree if e.tag == qn("p:sp")
                    and (e.find(qn("p:nvSpPr")).find(qn("p:cNvPr")).get("descr")
@@ -771,6 +870,16 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
         report.append(dict(page=page, lines=lines, shapes=boxes, links=hotspots,
                            pdf_links=page_links(page)))
 
+    if chrome is not None:
+        made = [L.slide_layout for L in chrome.layouts] + [plain]
+        for layout in made:
+            info = layout_info.get(id(layout), dict(titles=[], bodies=[]))
+            L = next((L for L in chrome.layouts if L.slide_layout is layout), None)
+            boxes = [chrome.ops[L.rep].keys[key].bbox for key in L.keys] if L else []
+            lay.configure_placeholders(layout, k, pw, ph, info["titles"], info["bodies"],
+                                       boxes, info.get("number"), info.get("footer"))
+        lay.remove_default_layouts(prs, keep=made)
+        prs.chrome = chrome
     add_sections(prs, doc.get_toc())
     prs.save(dst)
     return prs, report
@@ -799,7 +908,9 @@ def check(prs, report):
                             f"{len(rep['links'])} hotspots in the slide")
         pdf_text = norm("".join(l["text"] for l in rep["lines"]))
         ppt_text = norm("".join(s.text_frame.text for s in slide.shapes
-                                if s.has_text_frame and s.name.split(" ")[0] != "Link"))
+                                if s.has_text_frame and s.name.split(" ")[0] != "Link")
+                        + "".join(s.text_frame.text for s in slide.slide_layout.shapes
+                                  if s.has_text_frame and s.name.startswith("Theme text")))
         if pdf_text != ppt_text:
             miss = pdf_text - ppt_text
             extra = ppt_text - pdf_text
