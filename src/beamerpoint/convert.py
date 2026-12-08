@@ -701,11 +701,8 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             p.delete_link(l)
         if text == "native":                    # delete all glyphs ...
             strip_text(p)                       # ... except display-math symbols
-    if shapes and text != "native":
-        raise ValueError("--shapes needs --text native")
     if shapes:
         from . import shapes as vs
-        repeated = vs.repeated_paths(bare)      # theme chrome stays in the picture
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = slide_w, slide_h
@@ -721,6 +718,20 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
              else "Slide content as vector graphics")
     # Graphics layer: strip what becomes native shapes, then export each page
     # as SVG with exact gradients (see svg.py).
+    # Text still in the graphics layer (display-math operators; all text with
+    # text="vector") becomes native glyph-outline shapes in shapes mode.
+    glyphs = [None] * len(doc)
+    if shapes:
+        from .glyphs import glyph_runs
+        for i, p in enumerate(bare):
+            if p.get_text("text").strip():
+                glyphs[i] = glyph_runs(p)
+                p.add_redact_annot(p.rect)
+                p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                   graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    if shapes:
+        repeated = vs.repeated_paths(bare)      # theme chrome stays in the picture
     plans = ([vs.strip_vectors(p, repeated) for p in bare] if shapes
              else [None] * len(doc))
     svgs = [None] * len(doc) if raster else pages_to_svg(bare)
@@ -737,6 +748,9 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
         add_background(slide, png, svg_bytes, n + 1, slide_w, slide_h, descr)
         if plan is not None:                    # native shapes over the picture
             vs.add_vector_shapes(slide, plan, kp)
+        if glyphs[n]:
+            from .glyphs import add_glyph_shapes
+            add_glyph_shapes(slide, glyphs[n], kp)
 
         hotspots = []
         if links:
