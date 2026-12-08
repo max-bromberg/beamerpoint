@@ -1,0 +1,50 @@
+\documentclass[aspectratio=169]{beamer}
+% Default beamer: Computer Modern sans (no helvet), default triangle bullets.
+\beamertemplatenavigationsymbolsempty
+\title{Default fonts and lists}
+\author{Test Author}
+\begin{document}
+\begin{frame}{Nested lists with default bullets}
+\begin{itemize}
+  \item First level item with a fine flourish of ligatures: office, efficient, affluent
+  \begin{itemize}
+    \item Second level item
+    \begin{itemize}
+      \item Third level item
+    \end{itemize}
+  \end{itemize}
+  \item Another first level item that is long enough to wrap onto a second line because it keeps going and going
+\end{itemize}
+\begin{enumerate}
+  \item Numbered one
+  \item Numbered two
+  \begin{enumerate}
+    \item Nested a
+    \item Nested b
+  \end{enumerate}
+\end{enumerate}
+\end{frame}
+\begin{frame}{Runs and centered text}
+This paragraph mixes \textbf{bold}, \emph{emphasis}, \textcolor{red}{red words},
+\alert{alerted text} and \texttt{typewriter} inside one paragraph that is long enough
+to wrap over several lines, with an internationalization-friendly hyphenation
+candidate like electroencephalographically.
+
+\begin{center}
+A centered line\\
+followed by a much longer centered second line\\
+and a third
+\end{center}
+\end{frame}
+\begin{frame}{Blocks}
+\begin{block}{A block title}
+Block body text with \textbf{bold} in it.
+\end{block}
+\begin{alertblock}{Alert block}
+Alert body.
+\end{alertblock}
+\begin{exampleblock}{Example}
+Example body.
+\end{exampleblock}
+\end{frame}
+\end{document}

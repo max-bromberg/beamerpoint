@@ -1,0 +1,35 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{helvet}
+% Default navigation symbols kept (Named actions + GoTo links).
+\title{Links and navigation}
+\author{Link Tester}
+\begin{document}
+\frame{\titlepage}
+\begin{frame}{Contents}
+\tableofcontents
+\end{frame}
+\section{Buttons}
+\begin{frame}[label=menu]{Menu}
+\hyperlink{details}{\beamergotobutton{Go to details}}\quad
+\hyperlink{appendix}{\beamerskipbutton{Skip to appendix}}
+
+Plain \hyperlink{details}{text link to details} and a \hypertarget{here}{target here}.
+External: \href{https://example.com}{example.com} and \url{https://ctan.org/pkg/beamer}.
+Footnote mark here.\footnote{Footnote text with \href{https://example.org}{a link}.}
+\end{frame}
+\section{Details}
+\begin{frame}[label=details]{Details}
+Overlay one. \pause Overlay two.
+
+\hyperlink{menu}{\beamerreturnbutton{Back to menu}}
+\hyperlink{here}{jump to hypertarget}
+
+Named actions: \Acrobatmenu{FirstPage}{first} \Acrobatmenu{PrevPage}{prev}
+\Acrobatmenu{NextPage}{next} \Acrobatmenu{LastPage}{last} \Acrobatmenu{GoBack}{back}
+and slide links: \hyperlinkslideprev{\beamerbutton{prev slide}} \hyperlinkslidenext{\beamerbutton{next slide}}
+\end{frame}
+\appendix
+\begin{frame}[label=appendix]{Appendix}
+\hyperlink{menu<1>}{\beamerreturnbutton{Return}}
+\end{frame}
+\end{document}

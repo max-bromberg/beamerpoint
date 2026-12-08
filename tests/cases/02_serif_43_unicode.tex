@@ -1,0 +1,24 @@
+\documentclass{beamer}
+% 4:3, serif font theme, T1 + utf8, non-ASCII, footnotes, urls.
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usefonttheme{serif}
+\title{Serif, 4:3 and Unicode}
+\author{Ren\'ee Müller}
+\begin{document}
+\frame{\titlepage}
+\begin{frame}{Café, naïve, Zürich — “quoted” text}
+Accents: é è ê ë à ç ñ ø å ß ü Ö. Dashes: en–dash, em—dash. Quotes: “double” and ‘single’ and «guillemets».
+
+Ligatures: fi fl ff ffi ffl in \emph{official} \textbf{affluent} words.\footnote{A footnote with \url{https://example.org/path_with_underscore}.}
+
+Visit \url{https://www.example.com/some/long/path} or \href{https://ctan.org}{the CTAN site}.
+\end{frame}
+\begin{frame}{A long paragraph}
+Typesetting with \TeX{} produces hyphenation that PowerPoint does not reproduce: the
+characteristically incomprehensible institutionalization of counterrevolutionary
+internationalization manifests itself in hyphenated words at the ends of lines
+in this deliberately narrow column of serif text.
+\end{frame}
+\end{document}

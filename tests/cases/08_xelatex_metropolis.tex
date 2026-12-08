@@ -1,0 +1,30 @@
+% engine: xelatex
+\documentclass[aspectratio=169]{beamer}
+\usetheme{metropolis}
+\usepackage{fontspec}
+\setsansfont{Fira Sans}
+\setmonofont{DejaVu Sans Mono}
+\title{Metropolis with fontspec}
+\subtitle{XeLaTeX and a system font}
+\author{Zoë Šimić}
+\date{\today}
+\begin{document}
+\maketitle
+\begin{frame}{Fira Sans body — “typographic” quotes}
+Ligatures: fine flow, offline affinity. Non-ASCII: Ångström, façade, Æsir, Ł, ő.
+\begin{itemize}
+  \item \textbf{Bold} and \textit{italic} and \texttt{mono}
+  \item Math: $f(x) = \sum_i w_i x_i$
+\end{itemize}
+\end{frame}
+\section{A section}
+\begin{frame}{Standout}
+\metroset{block=fill}
+\begin{block}{Filled block}
+Body of a filled block.
+\end{block}
+\end{frame}
+\begin{frame}[standout]
+Questions?
+\end{frame}
+\end{document}

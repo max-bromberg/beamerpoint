@@ -1,0 +1,21 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{helvet}
+\usepackage{amsmath,amssymb}
+\beamertemplatenavigationsymbolsempty
+\begin{document}
+\begin{frame}{Inline math}
+Let $x_i \in \mathbb{R}$ with $\sum_{i=1}^{n} x_i^2 \le 1$ and $\alpha + \beta \times \gamma = \frac{a}{b}$.
+\begin{itemize}
+  \item Rate $\mu = 0.5$, $N \in \{1, 2, 4\}$, $p \sim \mathrm{Bernoulli}(0.3)$
+  \item Big-O: $O(n \log n)$ and $e^{-\lambda t}$, $\lVert v \rVert_2$
+\end{itemize}
+\end{frame}
+\begin{frame}{Display math}
+\[ \sum_{k=0}^{\infty} \frac{\lambda^k e^{-\lambda}}{k!} = 1 \qquad \int_0^1 f(x)\,dx \le \prod_{j} \theta_j \]
+\begin{align*}
+  T_{\text{wait}} &= \frac{\rho}{1-\rho} \cdot \frac{1}{\mu} \\
+  \mathbb{E}[S] &\ge \sqrt{\operatorname{Var}(S)}
+\end{align*}
+Text after display.
+\end{frame}
+\end{document}

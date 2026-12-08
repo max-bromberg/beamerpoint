@@ -1,0 +1,42 @@
+\documentclass[aspectratio=169]{beamer}
+\usetheme{Madrid}
+\usepackage{booktabs}
+\title[Short]{Madrid theme with tables}
+\author[A. Author]{Alice Author}
+\institute[Uni]{Some University}
+\date{2026}
+\begin{document}
+\frame{\titlepage}
+\begin{frame}{Tables}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\begin{tabular}{lrr}
+\toprule
+Method & Error & Ratio \\
+\midrule
+Alpha & 1.23 & 2.22$\times$ \\
+Beta & 1.07 & 2.18$\times$ \\
+\bottomrule
+\end{tabular}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{tabular}{|c|c|}
+\hline
+A & B \\ \hline
+long cell text & x \\ \hline
+\end{tabular}
+
+\vspace{1em}
+Right column text that wraps across a few lines in a narrow column.
+\end{column}
+\end{columns}
+\end{frame}
+\begin{frame}{Columns with lists}
+\begin{columns}
+\column{0.5\textwidth}
+\begin{itemize}\item Left one \item Left two\end{itemize}
+\column{0.5\textwidth}
+\begin{enumerate}\item Right one \item Right two\end{enumerate}
+\end{columns}
+\end{frame}
+\end{document}

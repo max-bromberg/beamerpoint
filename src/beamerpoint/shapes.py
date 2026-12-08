@@ -1,0 +1,1582 @@
+"""Native PowerPoint shapes for the vector graphics of a PDF page.
+
+Works on the text-free copy of the document (the converter's `bare`):
+
+    repeated = repeated_paths(bare)          # once, before stripping any page
+    for each page n:
+        plan = strip_vectors(bare[n], repeated)  # converted paths are removed
+                                                 # from bare[n] (in place)
+        ... render bare[n] (or remaining_pdf(bare[n])) as the background ...
+        add_vector_shapes(slide, plan, k)    # right after the background,
+                                             # before text and link hotspots
+
+How it works.  Content streams are interpreted directly (not via
+get_drawings), so every path-painting operator is known exactly, with its
+graphics state, clip and painting order.  Form XObjects that paint like inline
+content are followed.  Converted operators are replaced by `n` (end the path
+without painting; a pending clip still applies); forms holding converted paths
+are copied first, so other users of the form are unaffected.  Whatever is
+rendered from the page afterwards holds exactly the graphics not converted.
+
+Converted: fills and strokes in DeviceGray/RGB/CMYK (or ICC/Cal equivalents)
+with constant opacity and normal blending, unclipped or under rectangular
+clips (fills are clipped geometrically).  Kept in the background: shadings,
+images, forms that are transparency groups with group alpha/knockout, paths
+with soft masks (shadows) or blend modes, pattern fills, paths under
+non-rectangular clips they cross, strokes cut by a clip, fills whose winding
+PowerPoint could not reproduce, paths repeated on most pages (theme chrome),
+and anything painted under a kept item.
+
+Painting order is kept exactly: native shapes all sit above the background
+picture, so a path is converted only if no kept item painted later visibly
+overlaps it (bounding boxes first, then a with/without render of the kept
+item to get its real footprint).
+"""
+import copy
+import math
+import re
+
+from lxml import etree
+from pptx.oxml.ns import qn
+
+__all__ = ["repeated_paths", "strip_vectors", "remaining_pdf", "add_vector_shapes", "VectorPlan"]
+
+EMU_PER_PT = 12700
+HAIRLINE = 0.25          # PDF width 0 means "thinnest line": use 0.25 pt
+MAX_SPILL_WIDTH = 1.5    # pt: see eligible()
+CLUSTER_GAP = 1.5        # pt: shapes closer than this share a group
+
+
+# ===================================================================== parsing
+class Name(str):
+    pass
+
+
+class Ref:
+    def __init__(self, num):
+        self.num = num
+
+    def __repr__(self):
+        return f"Ref({self.num})"
+
+
+WS = b" \t\r\n\x0c\x00"
+DELIMS = b"()<>[]{}/%"
+_NUM = re.compile(rb"^[+-]?(\d+\.?\d*|\.\d+)$")
+
+
+class Lexer:
+    def __init__(self, data):
+        self.d = data
+        self.i = 0
+        self.n = len(data)
+
+    def skip(self):
+        d, n = self.d, self.n
+        while self.i < n:
+            c = d[self.i]
+            if c in WS:
+                self.i += 1
+            elif c == 0x25:                       # % comment
+                while self.i < n and d[self.i] not in b"\r\n":
+                    self.i += 1
+            else:
+                break
+
+    def token(self):
+        """Next (kind, value, start, end); kind in val/op/open/close/eof."""
+        self.skip()
+        d, i = self.d, self.i
+        if i >= self.n:
+            return ("eof", None, i, i)
+        c = d[i]
+        if c == 0x28:                             # ( literal string
+            depth, j, out = 0, i, bytearray()
+            j += 1
+            depth = 1
+            while j < self.n:
+                ch = d[j]
+                if ch == 0x5C:
+                    out.append(d[j + 1] if j + 1 < self.n else 0)
+                    j += 2
+                    continue
+                if ch == 0x28:
+                    depth += 1
+                elif ch == 0x29:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                out.append(ch)
+                j += 1
+            self.i = j + 1
+            return ("val", bytes(out), i, self.i)
+        if d.startswith(b"<<", i):
+            self.i = i + 2
+            return ("open", "<<", i, self.i)
+        if d.startswith(b">>", i):
+            self.i = i + 2
+            return ("close", ">>", i, self.i)
+        if c == 0x3C:                             # <hex>
+            j = d.index(b">", i)
+            self.i = j + 1
+            return ("val", bytes.fromhex(re.sub(rb"\s", b"", d[i + 1:j]).decode()
+                                         + ("0" if (j - i - 1) % 2 else "")), i, self.i)
+        if c in b"[{":
+            self.i = i + 1
+            return ("open", chr(c), i, self.i)
+        if c in b"]}":
+            self.i = i + 1
+            return ("close", chr(c), i, self.i)
+        if c == 0x2F:                             # /name
+            j = i + 1
+            while j < self.n and d[j] not in WS and d[j] not in DELIMS:
+                j += 1
+            self.i = j
+            name = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]),
+                          d[i + 1:j])
+            return ("val", Name(name.decode("latin1")), i, j)
+        j = i
+        while j < self.n and d[j] not in WS and d[j] not in DELIMS:
+            j += 1
+        if j == i:                                # stray delimiter
+            j += 1
+        self.i = j
+        w = d[i:j]
+        if _NUM.match(w):
+            return ("val", float(w), i, j)
+        if w in (b"true", b"false"):
+            return ("val", w == b"true", i, j)
+        if w == b"null":
+            return ("val", None, i, j)
+        return ("op", w.decode("latin1"), i, j)
+
+    def value_after(self, kind, val):
+        """Complete a composite value whose opening token was just read."""
+        if kind != "open":
+            return val
+        if val == "[":
+            out = []
+            while True:
+                k, v, *_ = self.token()
+                if k in ("close", "eof"):
+                    return out
+                if k == "op" and v == "R" and len(out) >= 2:
+                    out[-2:] = [Ref(int(out[-2]))]
+                    continue
+                out.append(self.value_after(k, v))
+        if val == "<<":
+            items = []
+            while True:
+                k, v, *_ = self.token()
+                if k in ("close", "eof"):
+                    break
+                if k == "op" and v == "R" and len(items) >= 2:
+                    items[-2:] = [Ref(int(items[-2]))]
+                    continue
+                items.append(self.value_after(k, v))
+            return {items[j]: items[j + 1] for j in range(0, len(items) - 1, 2)}
+        return val                                 # '{' (PostScript calc): ignore
+
+
+def parse_object(text):
+    lx = Lexer(text.encode("latin1") if isinstance(text, str) else text)
+    k, v, *_ = lx.token()
+    return lx.value_after(k, v)
+
+
+def content_ops(data):
+    """Yield (op, operands, start, end, operands_start) for a content stream."""
+    lx = Lexer(data)
+    operands = []
+    ostart = None
+    while True:
+        k, v, s, e = lx.token()
+        if k == "eof":
+            return
+        if k == "op":
+            if v == "BI":                           # inline image: skip its data
+                m = re.compile(rb"\sID\s").search(data, e)
+                if not m:
+                    return
+                end = re.compile(rb"\sEI(?=[\s]|$)").search(data, m.end())
+                stop = end.end() if end else len(data)
+                yield ("BI", [], s, stop, s)
+                lx.i = stop
+                operands, ostart = [], None
+                continue
+            yield (v, operands, s, e, s if ostart is None else ostart)
+            operands, ostart = [], None
+        else:
+            if ostart is None:
+                ostart = s
+            operands.append(lx.value_after(k, v))
+
+
+# ============================================================== resources
+class Resources:
+    """Lookups in a page's resource dictionary (inherited if necessary)."""
+
+    def __init__(self, page=None, form=None, parent=None):
+        if form is not None:                 # a form XObject's own resources
+            self.doc = parent.doc
+            has = self.doc.xref_get_key(form, "Resources")[0] != "null"
+            self.xref = form if has else parent.xref
+            self.cache = {} if has else parent.cache
+            return
+        self.doc = page.parent
+        x = page.xref
+        while self.doc.xref_get_key(x, "Resources")[0] == "null":
+            t, v = self.doc.xref_get_key(x, "Parent")
+            if t != "xref":
+                break
+            x = int(v.split()[0])
+        self.xref = x                        # the object holding /Resources
+        self.cache = {}
+
+    def get(self, category, name):
+        key = (category, name)
+        if key not in self.cache:
+            t, v = self.doc.xref_get_key(self.xref, f"Resources/{category}/{name}")
+            self.cache[key] = self._value(t, v)
+        return self.cache[key]
+
+    def _value(self, t, v):
+        if t == "xref":
+            num = int(v.split()[0])
+            obj = parse_object(self.doc.xref_object(num, compressed=True))
+            if isinstance(obj, dict):
+                obj["__xref__"] = num
+            return obj
+        if t in ("dict", "array"):
+            return parse_object(v)
+        if t == "name":
+            return Name(v.lstrip("/"))
+        if t in ("int", "float"):
+            return float(v)
+        if t == "null":
+            return None
+        return v
+
+    def deref(self, v):
+        if isinstance(v, Ref):
+            obj = parse_object(self.doc.xref_object(v.num, compressed=True))
+            if isinstance(obj, dict):
+                obj["__xref__"] = v.num
+            return obj
+        return v
+
+
+# =============================================================== geometry
+def mul(m, n):
+    """Matrix product m*n for PDF row-vector matrices (a b c d e f)."""
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
+            e * A + f * C + E, e * B + f * D + F)
+
+
+def apply(m, x, y):
+    return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+
+
+def bez(p0, p1, p2, p3, t):
+    u = 1 - t
+    return (u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+            u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1])
+
+
+def flatten(sub, steps=16):
+    """Polyline of a subpath (start, segs, closed)."""
+    pts = [sub["start"]]
+    cur = sub["start"]
+    for seg in sub["segs"]:
+        if seg[0] == "l":
+            pts.append(seg[1])
+        else:
+            pts.extend(bez(cur, seg[1], seg[2], seg[3], t / steps) for t in range(1, steps + 1))
+        cur = seg[-1]
+    return pts
+
+
+def bbox_of(pts):
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def union(a, b):
+    if a is None:
+        return b
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def intersect(a, b):
+    r = (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+    return r if r[0] <= r[2] and r[1] <= r[3] else None
+
+
+def overlaps(a, b, eps=0.05):
+    return (a[0] < b[2] - eps and b[0] < a[2] - eps and a[1] < b[3] - eps and b[1] < a[3] - eps)
+
+
+def inside(a, b, eps=0.05):
+    """bbox a within bbox b."""
+    return (a[0] >= b[0] - eps and a[1] >= b[1] - eps and a[2] <= b[2] + eps
+            and a[3] <= b[3] + eps)
+
+
+def signed_area(pts):
+    return 0.5 * sum(pts[i][0] * pts[i - 1][1] - pts[i - 1][0] * pts[i][1]
+                     for i in range(len(pts)))
+
+
+def point_in_poly(p, poly):
+    x, y = p
+    inside_ = False
+    for i in range(len(poly)):
+        x1, y1 = poly[i - 1]
+        x2, y2 = poly[i]
+        if (y1 > y) != (y2 > y):
+            if x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                inside_ = not inside_
+    return inside_
+
+
+def clip_polygon(pts, r):
+    """Sutherland-Hodgman against rect r (keeps winding inside r)."""
+    def clip(poly, inside_, cut):
+        out = []
+        for i in range(len(poly)):
+            p, q = poly[i - 1], poly[i]
+            if inside_(q):
+                if not inside_(p):
+                    out.append(cut(p, q))
+                out.append(q)
+            elif inside_(p):
+                out.append(cut(p, q))
+        return out
+
+    def cx(x):
+        return lambda p, q: (x, p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0]))
+
+    def cy(y):
+        return lambda p, q: (p[0] + (q[0] - p[0]) * (y - p[1]) / (q[1] - p[1]), y)
+
+    x0, y0, x1, y1 = r
+    poly = pts
+    for ins, cut in ((lambda p: p[0] >= x0, cx(x0)), (lambda p: p[0] <= x1, cx(x1)),
+                     (lambda p: p[1] >= y0, cy(y0)), (lambda p: p[1] <= y1, cy(y1))):
+        if not poly:
+            break
+        poly = clip(poly, ins, cut)
+    return poly
+
+
+def clip_polyline(pts, r):
+    """Pieces of a polyline inside rect r (Liang-Barsky per segment)."""
+    x0, y0, x1, y1 = r
+    pieces, cur = [], None
+    for i in range(1, len(pts)):
+        (ax, ay), (bx, by) = pts[i - 1], pts[i]
+        dx, dy = bx - ax, by - ay
+        t0, t1 = 0.0, 1.0
+        ok = True
+        for p, q in ((-dx, ax - x0), (dx, x1 - ax), (-dy, ay - y0), (dy, y1 - ay)):
+            if p == 0:
+                if q < 0:
+                    ok = False
+                    break
+            else:
+                t = q / p
+                if p < 0:
+                    t0 = max(t0, t)
+                else:
+                    t1 = min(t1, t)
+        if not ok or t0 > t1:
+            cur = None
+            continue
+        a = (ax + t0 * dx, ay + t0 * dy)
+        b = (ax + t1 * dx, ay + t1 * dy)
+        if cur is not None and t0 == 0.0:
+            cur.append(b)
+        else:
+            cur = [a, b]
+            pieces.append(cur)
+        if t1 < 1.0:
+            cur = None
+    return pieces
+
+
+# ====================================================== graphics state & items
+class State:
+    def __init__(self, ctm):
+        self.ctm = ctm
+        self.fill = (0.0, 0.0, 0.0)
+        self.stroke = (0.0, 0.0, 0.0)
+        self.fill_cs = self.stroke_cs = "DeviceGray"
+        self.ca = self.CA = 1.0
+        self.smask = False
+        self.blend = False
+        self.lw = 1.0
+        self.cap = 0
+        self.join = 0
+        self.miter = 10.0
+        self.dash = ([], 0.0)
+        self.clips = []                 # list of dict(bbox, rect, poly)
+
+    def copy(self):
+        s = State.__new__(State)
+        s.__dict__ = dict(self.__dict__)
+        s.clips = list(self.clips)
+        return s
+
+    def scale(self):
+        a, b, c, d = self.ctm[:4]
+        return math.sqrt(abs(a * d - b * c))
+
+
+def to_rgb(cs, vals):
+    if vals is None:
+        return None
+    vals = [v for v in vals if isinstance(v, float)]
+    if cs in ("DeviceGray", "G", "CalGray") and len(vals) == 1:
+        return (vals[0],) * 3
+    if cs in ("DeviceRGB", "RGB", "CalRGB") and len(vals) == 3:
+        return tuple(vals)
+    if cs in ("DeviceCMYK", "CMYK") and len(vals) == 4:
+        return cmyk_to_rgb(tuple(vals))
+    return None
+
+
+_CMYK = {}
+
+
+def cmyk_to_rgb(cmyk):
+    """CMYK -> sRGB the way MuPDF renders it (so shapes match the background)."""
+    if cmyk not in _CMYK:
+        import pymupdf
+        try:
+            pix = pymupdf.Pixmap(pymupdf.csCMYK, pymupdf.IRect(0, 0, 1, 1), False)
+            pix.set_pixel(0, 0, [max(0, min(255, round(v * 255))) for v in cmyk])
+            rgb = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            _CMYK[cmyk] = tuple(v / 255 for v in rgb.pixel(0, 0)[:3])
+        except Exception:
+            c, m, y, k = cmyk
+            _CMYK[cmyk] = ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+    return _CMYK[cmyk]
+
+
+class Item:
+    """One painting operation, in painting order."""
+
+    def __init__(self, kind, bbox, op_index=None):
+        self.kind = kind          # 'path' or a keep reason ('shading', 'form', ...)
+        self.bbox = bbox
+        self.op_index = op_index
+        self.convert = False
+        self.why = kind
+
+
+class PathItem(Item):
+    def full_of(self):
+        x0, y0, x1, y1 = self.geom
+        return (x0 - self.ext, y0 - self.ext, x1 + self.ext, y1 + self.ext)
+
+    def __init__(self, op_index, subpaths, fill, stroke, evenodd, st, page_rect):
+        self.subpaths = subpaths
+        self.do_fill = fill
+        self.do_stroke = stroke
+        self.evenodd = evenodd
+        self.fill_rgb = st.fill if fill else None
+        self.stroke_rgb = st.stroke if stroke else None
+        self.ca, self.CA = st.ca, st.CA
+        self.lw = (st.lw if st.lw > 0 else HAIRLINE / max(st.scale(), 1e-9)) * st.scale()
+        self.cap, self.join, self.miter = st.cap, st.join, st.miter
+        self.dash = ([abs(v) * st.scale() for v in st.dash[0]], st.dash[1] * st.scale())
+        self.clips = st.clips
+        self.smask, self.blend = st.smask, st.blend
+        self.polys = [flatten(s) for s in subpaths]
+        pts = [p for poly in self.polys for p in poly]
+        geom = bbox_of(pts) if pts else (0, 0, 0, 0)
+        self.geom = geom
+        ext = self.lw / 2 * (1.5 if self.join == 0 else 1.0) if stroke else 0
+        full = (geom[0] - ext, geom[1] - ext, geom[2] + ext, geom[3] + ext)
+        self.full = full                        # unclipped painted extent
+        self.ext = ext
+        vis = full
+        for c in self.clips:
+            vis = intersect(vis, c["bbox"]) if vis else None
+        super().__init__("path", vis or (0, 0, 0, 0), op_index)
+        self.empty = vis is None or not pts
+        self.sig = (tuple((round(x, 1), round(y, 1)) for x, y in pts), self.fill_rgb,
+                    self.stroke_rgb, round(self.ca, 3), round(self.CA, 3), self.do_fill,
+                    self.do_stroke, round(self.lw, 2))
+
+
+# ============================================================= interpreter
+PAINT = {"S": (False, True, False, False), "s": (False, True, False, True),
+         "f": (True, False, False, False), "F": (True, False, False, False),
+         "f*": (True, False, True, False), "B": (True, True, False, False),
+         "B*": (True, True, True, False), "b": (True, True, False, True),
+         "b*": (True, True, True, True), "n": None}
+
+
+class Stream:
+    """A content stream: the page's, or a form XObject's (inlined)."""
+
+    def __init__(self, data, xref=None, parent=None, call=None, res=None):
+        self.data = data
+        self.ops = list(content_ops(data))
+        self.xref = xref            # form XObject xref (None: the page)
+        self.parent = parent        # index of the calling stream
+        self.call = call            # op index of the `Do` in the parent stream
+        self.res = res
+
+
+MAX_FORM_DEPTH = 6
+
+
+def interpret(page):
+    """Return (streams, items): streams[0] is the page, items in painting order.
+
+    Form XObjects that paint like inline content (no transparency group with
+    knockout, no group alpha/soft mask at the `Do`) are interpreted in place,
+    so paths in included figures can be converted too.
+    """
+    res0 = Resources(page)
+    streams = [Stream(page.read_contents(), res=res0)]
+    tm = page.transformation_matrix
+    st0 = State((tm.a, tm.b, tm.c, tm.d, tm.e, tm.f))
+    page_bbox = (page.rect.x0, page.rect.y0, page.rect.x1, page.rect.y1)
+    items = []
+    run_stream(0, st0, streams, items, page_bbox, [])
+    return streams, items
+
+
+def run_stream(sid, st, streams, items, page_bbox, active):
+    stream = streams[sid]
+    res = stream.res
+    stack = []
+    path = []                   # subpaths
+    cur = None                  # current point (device)
+    sub = None
+    pending_clip = None
+    in_text = False
+
+    def clip_bbox():
+        b = page_bbox
+        for c in st.clips:
+            b = intersect(b, c["bbox"]) if b else None
+        return b
+
+    def keep(kind, bbox, idx):
+        if bbox is not None:
+            it = Item(kind, bbox, idx)
+            it.stream = sid
+            items.append(it)
+
+    def new_sub(p):
+        nonlocal sub
+        sub = dict(start=p, segs=[], closed=False, re=False)
+        path.append(sub)
+
+    def pt(x, y):
+        return apply(st.ctm, x, y)
+
+    for idx, (op, a, s, e, _) in enumerate(stream.ops):
+        try:
+            if op == "q":
+                stack.append(st.copy())
+            elif op == "Q":
+                if stack:
+                    st = stack.pop()
+            elif op == "cm" and len(a) == 6:
+                st.ctm = mul(tuple(a), st.ctm)
+            elif op == "w":
+                st.lw = a[0]
+            elif op == "J":
+                st.cap = int(a[0])
+            elif op == "j":
+                st.join = int(a[0])
+            elif op == "M":
+                st.miter = a[0]
+            elif op == "d":
+                st.dash = (list(a[0]), a[1])
+            elif op in ("g", "G", "rg", "RG", "k", "K"):
+                cs = {"g": "DeviceGray", "rg": "DeviceRGB", "k": "DeviceCMYK"}[op.lower()]
+                if op.islower():
+                    st.fill_cs, st.fill = cs, to_rgb(cs, a)
+                else:
+                    st.stroke_cs, st.stroke = cs, to_rgb(cs, a)
+            elif op in ("cs", "CS"):
+                cs = colorspace(res, a[0])
+                init = {"DeviceGray": (0.0, 0.0, 0.0), "DeviceRGB": (0.0, 0.0, 0.0),
+                        "DeviceCMYK": (0.0, 0.0, 0.0)}.get(cs)
+                if op == "cs":
+                    st.fill_cs, st.fill = cs, init
+                else:
+                    st.stroke_cs, st.stroke = cs, init
+            elif op in ("sc", "scn"):
+                st.fill = to_rgb(st.fill_cs, a) if not any(isinstance(v, Name) for v in a) else None
+            elif op in ("SC", "SCN"):
+                st.stroke = (to_rgb(st.stroke_cs, a)
+                             if not any(isinstance(v, Name) for v in a) else None)
+            elif op == "gs":
+                gs = res.get("ExtGState", a[0]) or {}
+                if "CA" in gs:
+                    st.CA = float(gs["CA"])
+                if "ca" in gs:
+                    st.ca = float(gs["ca"])
+                if "SMask" in gs:
+                    st.smask = not (isinstance(gs["SMask"], str) and gs["SMask"] == "None")
+                if "BM" in gs:
+                    bm = gs["BM"]
+                    bm = bm[0] if isinstance(bm, list) and bm else bm
+                    st.blend = bm not in ("Normal", "Compatible")
+                if "LW" in gs:
+                    st.lw = float(gs["LW"])
+                if "LC" in gs:
+                    st.cap = int(gs["LC"])
+                if "LJ" in gs:
+                    st.join = int(gs["LJ"])
+                if "ML" in gs:
+                    st.miter = float(gs["ML"])
+                if "D" in gs:
+                    st.dash = (list(gs["D"][0]), gs["D"][1])
+                if "TR" in gs or "TR2" in gs:
+                    st.blend = True             # transfer functions: leave alone
+            elif op == "m":
+                cur = pt(a[0], a[1])
+                new_sub(cur)
+            elif op == "l":
+                if sub is None or sub["closed"]:
+                    new_sub(cur)
+                cur = pt(a[0], a[1])
+                sub["segs"].append(("l", cur))
+            elif op in ("c", "v", "y"):
+                if sub is None or sub["closed"]:
+                    new_sub(cur)
+                if op == "c":
+                    p1, p2, p3 = pt(a[0], a[1]), pt(a[2], a[3]), pt(a[4], a[5])
+                elif op == "v":
+                    p1, p2, p3 = cur, pt(a[0], a[1]), pt(a[2], a[3])
+                else:
+                    p1, p2, p3 = pt(a[0], a[1]), pt(a[2], a[3]), pt(a[2], a[3])
+                sub["segs"].append(("c", p1, p2, p3))
+                cur = p3
+            elif op == "h":
+                if sub is not None and not sub["closed"]:
+                    sub["closed"] = True
+                    cur = sub["start"]
+            elif op == "re":
+                x, y, w, h = a
+                p0 = pt(x, y)
+                new_sub(p0)
+                sub["segs"] += [("l", pt(x + w, y)), ("l", pt(x + w, y + h)),
+                                ("l", pt(x, y + h))]
+                sub["closed"] = True
+                sub["re"] = True
+                cur = p0
+            elif op in ("W", "W*"):
+                pending_clip = op
+            elif op in PAINT:
+                spec = PAINT[op]
+                if spec is not None and path:
+                    fill, stroke, eo, close = spec
+                    if close and path and not path[-1]["closed"]:
+                        path[-1]["closed"] = True
+                    subs = [sp for sp in path if sp["segs"]]
+                    if subs:
+                        if in_text:
+                            keep("text-path", clip_bbox(), idx)
+                        else:
+                            it = PathItem(idx, subs, fill, stroke, eo, st, page_bbox)
+                            it.stream = sid
+                            items.append(it)
+                if pending_clip:
+                    add_clip(st, [sp for sp in path if sp["segs"]], pending_clip == "W*")
+                pending_clip = None
+                path, sub = [], None
+            elif op == "sh":
+                keep("shading", clip_bbox(), idx)
+            elif op == "Do":
+                xo = res.get("XObject", a[0]) or {}
+                if xo.get("Subtype") == "Image":
+                    corners = [pt(0, 0), pt(1, 0), pt(0, 1), pt(1, 1)]
+                    b = clip_bbox()
+                    keep("image", intersect(bbox_of(corners), b) if b else None, idx)
+                elif inlinable(xo, st, active):
+                    run_form(sid, idx, xo, st, streams, items, page_bbox, active)
+                else:
+                    bb = xo.get("BBox", [0, 0, 0, 0])
+                    mat = tuple(xo.get("Matrix", [1, 0, 0, 1, 0, 0]))
+                    m = mul(mat, st.ctm)
+                    corners = [apply(m, bb[0], bb[1]), apply(m, bb[2], bb[1]),
+                               apply(m, bb[0], bb[3]), apply(m, bb[2], bb[3])]
+                    b = clip_bbox()
+                    keep("form", intersect(bbox_of(corners), b) if b else None, idx)
+            elif op == "BI":
+                corners = [pt(0, 0), pt(1, 0), pt(0, 1), pt(1, 1)]
+                b = clip_bbox()
+                keep("image", intersect(bbox_of(corners), b) if b else None, idx)
+            elif op == "BT":
+                in_text = True
+            elif op == "ET":
+                in_text = False
+            elif op in ("Tj", "TJ", "'", '"'):
+                keep("text", clip_bbox(), idx)     # not expected on a bare page
+        except (IndexError, TypeError, ValueError, KeyError, ZeroDivisionError):
+            # malformed operands: be safe, everything so far stays in the picture
+            keep("unparsed", page_bbox, idx)
+
+
+def add_clip(st, subs, evenodd):
+    polys = [flatten(sp) for sp in subs]
+    if polys:
+        b = bbox_of([p for poly in polys for p in poly])
+        rect = len(subs) == 1 and is_axis_rect(subs[0])
+        st.clips = st.clips + [dict(bbox=b, rect=rect, polys=polys, evenodd=evenodd)]
+    else:
+        st.clips = st.clips + [dict(bbox=(0, 0, 0, 0), rect=True, polys=[], evenodd=False)]
+
+
+def inlinable(xo, st, active):
+    """Can this form XObject be treated as if its content were inline?"""
+    xref = xo.get("__xref__")
+    if xo.get("Subtype") != "Form" or xref is None or xref in active:
+        return False
+    if len(active) >= MAX_FORM_DEPTH:
+        return False
+    group = xo.get("Group")
+    if isinstance(group, dict) and group.get("S") == "Transparency":
+        # A group is composited as a whole: only equivalent to inline painting
+        # with normal blending, full alpha, no soft mask and no knockout.
+        if group.get("K") is True or st.ca < 0.999 or st.CA < 0.999 or st.smask or st.blend:
+            return False
+    elif group is not None and not isinstance(group, dict):
+        return False                            # indirect group dict: be safe
+    return True
+
+
+def run_form(sid, idx, xo, st, streams, items, page_bbox, active):
+    import pymupdf  # noqa: F401  (doc access goes through Resources)
+    parent = streams[sid]
+    doc = parent.res.doc
+    xref = xo["__xref__"]
+    data = doc.xref_stream(xref) or b""
+    res = Resources(form=xref, parent=parent.res)
+    child = Stream(data, xref=xref, parent=sid, call=idx, res=res)
+    streams.append(child)
+    cst = st.copy()
+    mat = tuple(float(v) for v in xo.get("Matrix", [1, 0, 0, 1, 0, 0]))
+    cst.ctm = mul(mat, st.ctm)
+    bb = [float(v) for v in xo.get("BBox", [0, 0, 0, 0])]
+    box = dict(start=apply(cst.ctm, bb[0], bb[1]),
+               segs=[("l", apply(cst.ctm, bb[2], bb[1])), ("l", apply(cst.ctm, bb[2], bb[3])),
+                     ("l", apply(cst.ctm, bb[0], bb[3]))], closed=True, re=True)
+    add_clip(cst, [box], False)
+    run_stream(len(streams) - 1, cst, streams, items, page_bbox, active + [xref])
+
+
+def colorspace(res, name):
+    if name in ("DeviceGray", "DeviceRGB", "DeviceCMYK", "Pattern"):
+        return str(name)
+    cs = res.get("ColorSpace", name)
+    cs = res.deref(cs)
+    if isinstance(cs, list) and cs:
+        kind = cs[0]
+        if kind == "ICCBased" and len(cs) > 1:
+            d = res.deref(cs[1])
+            n = int(d.get("N", 0)) if isinstance(d, dict) else 0
+            return {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}.get(n, "?")
+        if kind in ("CalRGB", "CalGray"):
+            return "DeviceRGB" if kind == "CalRGB" else "DeviceGray"
+    if isinstance(cs, str) and cs in ("DeviceGray", "DeviceRGB", "DeviceCMYK"):
+        return str(cs)
+    return "?"                                  # Separation, Indexed, Lab, Pattern...
+
+
+def is_axis_rect(sub, tol=0.02):
+    """Closed subpath of straight lines forming an axis-aligned rectangle."""
+    if any(s[0] != "l" for s in sub["segs"]):
+        return False
+    pts = [sub["start"]] + [s[1] for s in sub["segs"]]
+    if len(pts) == 5 and abs(pts[0][0] - pts[4][0]) < tol and abs(pts[0][1] - pts[4][1]) < tol:
+        pts = pts[:4]
+    if len(pts) != 4:
+        return False
+    for i in range(4):
+        p, q = pts[i - 1], pts[i]
+        if abs(p[0] - q[0]) > tol and abs(p[1] - q[1]) > tol:
+            return False
+    xs = sorted(p[0] for p in pts)
+    ys = sorted(p[1] for p in pts)
+    return xs[1] - xs[0] < tol and xs[3] - xs[2] < tol and ys[1] - ys[0] < tol \
+        and ys[3] - ys[2] < tol
+
+
+# ================================================================ decisions
+class VectorPlan:
+    """Result of strip_vectors: converted items and statistics."""
+
+    def __init__(self, page, items, counts):
+        self.page_rect = page.rect
+        self.items = items
+        self.converted = [it for it in items if it.convert]
+        self.counts = counts
+
+    def __repr__(self):
+        return f"VectorPlan({len(self.converted)} converted, kept: {self.counts})"
+
+
+def eligible(it):
+    """Why a path cannot be a native shape (or None if it can)."""
+    if it.empty:
+        return "empty"
+    if it.smask:
+        return "soft mask"
+    if it.blend:
+        return "blend mode"
+    if it.do_fill and it.fill_rgb is None:
+        return "fill colour space"
+    if it.do_stroke and it.stroke_rgb is None:
+        return "stroke colour space"
+    # clipping
+    rect = None
+    for c in it.clips:
+        if c["rect"]:
+            rect = c["bbox"] if rect is None else intersect(rect, c["bbox"])
+            if rect is None:
+                return "empty"
+        elif not inside_clip(it.full, c):
+            return "non-rectangular clip"
+    it.cliprect = rect if rect is not None and not inside(it.full, rect, 0.01) else None
+    if it.cliprect is not None and it.do_stroke and not solid_rect(it):
+        # DrawingML cannot clip a stroke.  Cutting the centre line leaves up to
+        # half a line width beyond the clip edge, so keep such strokes in the
+        # background; a stroke whose centre line stays inside and only its
+        # outer half-width reaches over the edge is accepted for thin lines.
+        if not inside(it.geom, it.cliprect, 0.01):
+            return "stroke crosses clip"
+        if it.lw > MAX_SPILL_WIDTH:
+            return "stroke crosses clip"
+    if it.do_fill and not fill_rule_ok(it):
+        return "fill rule"
+    return None
+
+
+def solid_rect(it):
+    """Axis rectangle filled and stroked in one opaque colour, miter joins."""
+    return (len(it.subpaths) == 1 and is_axis_rect(it.subpaths[0]) and it.do_fill
+            and it.do_stroke and it.fill_rgb == it.stroke_rgb and it.ca >= 0.999
+            and it.CA >= 0.999 and it.join == 0 and not any(v > 0 for v in it.dash[0]))
+
+
+def inside_clip(b, clip):
+    """bbox b entirely inside a (convex, single-subpath) clip path."""
+    if len(clip["polys"]) != 1:
+        return False
+    poly = clip["polys"][0]
+    if not inside(b, clip["bbox"]):
+        return False
+    if not is_convex(poly):
+        return False
+    return all(point_in_poly(p, poly) for p in ((b[0], b[1]), (b[2], b[1]), (b[0], b[3]),
+                                                 (b[2], b[3])))
+
+
+def is_convex(poly):
+    sign = 0
+    n = len(poly)
+    for i in range(n):
+        (ax, ay), (bx, by), (cx, cy) = poly[i - 2], poly[i - 1], poly[i]
+        z = (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+        if abs(z) > 1e-9:
+            if sign and (z > 0) != (sign > 0):
+                return False
+            sign = z
+    return True
+
+
+def fill_rule_ok(it):
+    """Make the fill render the same whatever rule PowerPoint applies.
+
+    DrawingML has no fill rule.  With non-overlapping subpaths both rules
+    agree; with properly nested subpaths they agree when orientations
+    alternate with depth; we reverse subpaths to achieve that when the PDF
+    rule says so.  Anything else is kept in the picture.
+    """
+    polys = it.polys
+    n = len(polys)
+    if n == 1:
+        return True
+    boxes = [bbox_of(p) for p in polys]
+    depth = [0] * n
+    container = [[] for _ in range(n)]
+    for i in range(n):
+        for j in range(n):
+            if i != j and overlaps(boxes[i], boxes[j], 0):
+                inner_in = all(point_in_poly(p, polys[j]) for p in polys[i][::max(1, len(polys[i]) // 8)])
+                if inner_in and inside(boxes[i], boxes[j], 0):
+                    container[i].append(j)
+                elif not (inside(boxes[j], boxes[i], 0)):
+                    return False                       # crossing subpaths
+    for i in range(n):
+        depth[i] = len(container[i])
+    if not any(depth):
+        return True
+    areas = [signed_area(p) for p in polys]
+    if it.evenodd:
+        # fill = odd nesting; force alternating orientation so nonzero agrees
+        it.reverse = [((areas[i] > 0) != (depth[i] % 2 == 0)) for i in range(n)]
+        return True
+    # nonzero: winding of the region just inside subpath i
+    for i in range(n):
+        w = sum(1 if areas[j] > 0 else -1 for j in container[i] + [i])
+        if (w != 0) != (depth[i] % 2 == 0):
+            return False
+    return True
+
+
+def repeated_paths(pages, min_share=0.5, min_pages=3):
+    """Signatures of paths drawn identically on many pages (theme chrome).
+
+    Pass the result to strip_vectors(..., repeated=...) so the logo, title-bar
+    highlights and footline decoration stay in the background picture instead
+    of becoming loose shapes on every slide.
+    """
+    pages = list(pages)
+    count = {}
+    for page in pages:
+        _, items = interpret(page)
+        for sig in {it.sig for it in items if it.kind == "path"}:
+            count[sig] = count.get(sig, 0) + 1
+    need = max(min_pages, min_share * len(pages))
+    return {sig for sig, c in count.items() if c >= need}
+
+
+def strip_vectors(page, repeated=frozenset(), exact_overlap=True):
+    """Analyse a text-free page, remove what becomes native shapes.
+
+    The page (and any form XObject holding converted paths, via private
+    copies) is rewritten so that converted path-painting operators become
+    `n`; rendering the page afterwards gives the background without them.
+    `repeated`: signatures from repeated_paths(); those paths stay in the
+    background.  exact_overlap: when a kept item's bounding box overlaps a
+    candidate path, render the page with and without the kept item to see
+    whether it really paints there (soft-mask shadows have loose boxes).
+    Returns a VectorPlan for add_vector_shapes.
+    """
+    doc = page.parent
+    xrefs = page.get_contents()
+    if len(xrefs) > 1:                              # one content stream
+        doc.update_stream(xrefs[0], page.read_contents())
+        page.set_contents(xrefs[0])
+    streams, items = interpret(page)
+    reasons = {}
+    fp = Footprints(page, streams) if exact_overlap else None
+    # reverse sweep: convert only if nothing kept later overlaps it
+    kept_after = []
+    for it in reversed(items):
+        if it.kind != "path":
+            why = it.kind
+        elif it.sig in repeated:
+            why = "repeated on many pages"
+        else:
+            it.reverse = None
+            why = eligible(it)
+            if why is None and any(overlaps(it.bbox, b.bbox) and
+                                   (fp is None or fp.touches(b, it.bbox))
+                                   for b in kept_after):
+                why = "under background item"
+        if why is None:
+            it.convert = True
+        else:
+            it.why = why
+            if why != "empty":
+                kept_after.append(it)
+            reasons[why] = reasons.get(why, 0) + 1
+    rewrite(page, streams, [it for it in items if it.convert])
+    return VectorPlan(page, items, reasons)
+
+
+def apply_edits(data, edits):
+    out, pos = [], 0
+    for s, e, rep in sorted(edits):
+        out += [data[pos:s], rep]
+        pos = e
+    out.append(data[pos:])
+    return b"".join(out)
+
+
+def rewrite(page, streams, converted):
+    """Replace converted painting operators by `n`.
+
+    A form XObject that holds converted paths is copied (it may be used
+    elsewhere), the copy is edited, and its caller is pointed at the copy
+    under a new resource name.  Adding a name to a shared resource
+    dictionary does not affect anybody else.
+    """
+    doc = page.parent
+    edits = {}
+    for it in converted:
+        _, _, s, e, _ = streams[it.stream].ops[it.op_index]
+        edits.setdefault(it.stream, []).append((s, e, b" n "))
+    need = set(edits)
+    for sid in list(need):
+        while sid:
+            sid = streams[sid].parent
+            need.add(sid)
+    pending = {}                                # caller sid -> [(name, xref)]
+    for sid in sorted(need, reverse=True):
+        stream = streams[sid]
+        data = apply_edits(stream.data, edits.get(sid, []))
+        if sid == 0:
+            doc.update_stream(page.get_contents()[0], data)
+            target = page.xref
+        else:
+            new = doc.get_new_xref()
+            doc.update_object(new, doc.xref_object(stream.xref, compressed=True))
+            for key in ("Filter", "DecodeParms"):
+                doc.xref_set_key(new, key, "null")
+            doc.update_stream(new, data)
+            target = new
+        for name, x in pending.get(sid, []):
+            owner = stream.res.xref
+            if sid and owner == stream.xref:
+                owner = target                  # resources live in the form copy
+            doc.xref_set_key(owner, f"Resources/XObject/{name}", f"{x} 0 R")
+        if sid:
+            name = f"PPTXv{target}"
+            pending.setdefault(stream.parent, []).append((name, target))
+            _, _, s, e, os_ = streams[stream.parent].ops[stream.call]
+            edits.setdefault(stream.parent, []).append(
+                (os_, e, f" /{name} Do ".encode()))
+
+
+class Footprints:
+    """Where a kept item really changes pixels (render with and without it).
+
+    The stream holding the item is edited temporarily in the document and
+    restored right after rendering.
+    """
+
+    ZOOM = 4                 # 288 dpi
+    THRESHOLD = 2            # levels out of 255 that count as "paints here"
+
+    def __init__(self, page, streams):
+        import pymupdf
+        self.pymupdf = pymupdf
+        self.page = page
+        self.doc = page.parent
+        self.streams = streams
+        self.cache = {}
+
+    def _xref(self, sid):
+        return self.page.get_contents()[0] if sid == 0 else self.streams[sid].xref
+
+    def _render(self, clip):
+        z = self.ZOOM
+        pm = self.page.get_pixmap(matrix=self.pymupdf.Matrix(z, z), clip=clip, alpha=False)
+        import numpy as np
+        return np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.height, pm.width, pm.n)
+
+    def mask(self, item):
+        key = (item.stream, item.op_index)
+        if key not in self.cache:
+            import numpy as np
+            x0, y0, x1, y1 = item.bbox
+            clip = self.pymupdf.Rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1) & self.page.rect
+            stream = self.streams[item.stream]
+            _, _, s, e, os_ = stream.ops[item.op_index]
+            cut = (stream.data[:s] + b" n " + stream.data[e:] if item.kind == "path"
+                   else stream.data[:os_] + b" " + stream.data[e:])
+            xref = self._xref(item.stream)
+            a = self._render(clip)
+            self.doc.update_stream(xref, cut)
+            try:
+                b = self._render(clip)
+            finally:
+                self.doc.update_stream(xref, stream.data)
+            m = None if a.shape != b.shape else (
+                np.abs(a.astype(np.int16) - b).max(axis=2) > self.THRESHOLD)
+            self.cache[key] = (clip, m)
+        return self.cache[key]
+
+    def touches(self, item, box):
+        """Does kept `item` visibly paint inside bbox `box` (pt)?"""
+        clip, m = self.mask(item)
+        if m is None:
+            return True
+        z = self.ZOOM
+        c0 = max(0, int((box[0] - clip.x0) * z) - 1)
+        r0 = max(0, int((box[1] - clip.y0) * z) - 1)
+        c1 = min(m.shape[1], int(math.ceil((box[2] - clip.x0) * z)) + 1)
+        r1 = min(m.shape[0], int(math.ceil((box[3] - clip.y0) * z)) + 1)
+        if c0 >= c1 or r0 >= r1:
+            return False
+        return bool(m[r0:r1, c0:c1].any())
+
+
+def remaining_pdf(page):
+    """A one-page PDF of what strip_vectors left on `page` (the background).
+
+    Call after strip_vectors(page); the page itself is already modified in
+    place, so rendering `page` directly works too.
+    """
+    import pymupdf
+    out = pymupdf.open()
+    out.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+    return out
+
+
+# ================================================================ DrawingML
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+
+
+def E(tag, attrib=None, *children):
+    el = etree.Element(qn(tag), {k: str(v) for k, v in (attrib or {}).items()})
+    for c in children:
+        if c is not None:
+            el.append(c)
+    return el
+
+
+def color_el(rgb, alpha):
+    hexv = "".join(f"{max(0, min(255, round(c * 255))):02X}" for c in rgb)
+    c = E("a:srgbClr", {"val": hexv})
+    if alpha < 0.999:
+        c.append(E("a:alpha", {"val": int(round(max(0.0, alpha) * 100000))}))
+    return c
+
+
+def fill_el(rgb, alpha):
+    if rgb is None:
+        return E("a:noFill")
+    return E("a:solidFill", None, color_el(rgb, alpha))
+
+
+def line_el(it, k, stroke=True):
+    if not stroke or it.stroke_rgb is None:
+        return E("a:ln", None, E("a:noFill"))
+    w = max(1, int(round(it.lw * k * EMU_PER_PT)))
+    ln = E("a:ln", {"w": w, "cap": {0: "flat", 1: "rnd", 2: "sq"}.get(it.cap, "flat")})
+    ln.append(fill_el(it.stroke_rgb, it.CA))
+    arr = [v for v in it.dash[0]]
+    if arr and any(v > 0 for v in arr):
+        if len(arr) % 2:
+            arr = arr * 2
+        lw = max(it.lw, 1e-6)
+        cd = E("a:custDash")
+        for i in range(0, len(arr), 2):
+            cd.append(E("a:ds", {"d": max(1, int(round(arr[i] / lw * 100000))),
+                                 "sp": max(1, int(round(arr[i + 1] / lw * 100000)))}))
+        ln.append(cd)
+    else:
+        ln.append(E("a:prstDash", {"val": "solid"}))
+    if it.join == 1:
+        ln.append(E("a:round"))
+    elif it.join == 2:
+        ln.append(E("a:bevel"))
+    else:
+        ln.append(E("a:miter", {"lim": int(round(max(it.miter, 1) * 100000))}))
+    return ln
+
+
+class Shape:
+    """A native shape: geometry (preset or custom) + fill + line, in pt."""
+
+    def __init__(self, item, kind, box, fill, stroke, geom=None, adj=None, line=None,
+                 name=None):
+        self.item, self.kind, self.box = item, kind, box
+        self.fill, self.stroke = fill, stroke
+        self.geom, self.adj, self.line = geom, adj, line
+        self.name = name
+
+
+def emu(v, k):
+    return int(round(v * k * EMU_PER_PT))
+
+
+def shape_xml(sh, k, sid):
+    it = sh.item
+    x0, y0, x1, y1 = sh.box
+    off = (emu(x0, k), emu(y0, k))
+    ext = (max(1, emu(x1, k) - off[0]), max(1, emu(y1, k) - off[1]))
+    if sh.kind == "line":
+        (ax, ay), (bx, by) = sh.line
+        xf = {}
+        if bx < ax - 1e-6:
+            xf["flipH"] = 1
+        if by < ay - 1e-6:
+            xf["flipV"] = 1
+        el = E("p:cxnSp", None,
+               E("p:nvCxnSpPr", None, E("p:cNvPr", {"id": sid, "name": f"{sh.name} {sid}"}),
+                 E("p:cNvCxnSpPr"), E("p:nvPr")))
+        geom = E("a:prstGeom", {"prst": "line"}, E("a:avLst"))
+    else:
+        el = E("p:sp", None,
+               E("p:nvSpPr", None, E("p:cNvPr", {"id": sid, "name": f"{sh.name} {sid}"}),
+                 E("p:cNvSpPr"), E("p:nvPr")))
+        xf = {}
+        if sh.kind == "custom":
+            geom = cust_geom(sh.geom, off, ext, k, sh.fill)
+        else:
+            av = E("a:avLst")
+            if sh.adj is not None:
+                av.append(E("a:gd", {"name": "adj", "fmla": f"val {sh.adj}"}))
+            geom = E("a:prstGeom", {"prst": sh.kind}, av)
+    sppr = E("p:spPr", None,
+             E("a:xfrm", xf, E("a:off", {"x": off[0], "y": off[1]}),
+               E("a:ext", {"cx": ext[0], "cy": ext[1]})),
+             geom,
+             fill_el(it.fill_rgb if sh.fill else None, it.ca),
+             line_el(it, k, sh.stroke))
+    el.append(sppr)
+    return el, (off[0], off[1], off[0] + ext[0], off[1] + ext[1])
+
+
+def cust_geom(subs, off, ext, k, filled):
+    """subs: list of (points-or-segments, closed). Coordinates in pt."""
+    path = E("a:path", {"w": ext[0], "h": ext[1]})
+    if not filled:
+        path.set("fill", "none")
+
+    def P_(p):
+        return E("a:pt", {"x": emu(p[0], k) - off[0], "y": emu(p[1], k) - off[1]})
+
+    for start, segs, closed in subs:
+        path.append(E("a:moveTo", None, P_(start)))
+        for s in segs:
+            if s[0] == "l":
+                path.append(E("a:lnTo", None, P_(s[1])))
+            else:
+                path.append(E("a:cubicBezTo", None, P_(s[1]), P_(s[2]), P_(s[3])))
+        if closed:
+            path.append(E("a:close"))
+    return E("a:custGeom", None, E("a:avLst"), E("a:gdLst"), E("a:ahLst"), E("a:cxnLst"),
+             E("a:rect", {"l": 0, "t": 0, "r": "r", "b": "b"}),
+             E("a:pathLst", None, path))
+
+
+def reversed_sub(sp):
+    """Reverse a subpath (start, segs, closed)."""
+    pts = [sp["start"]]
+    for s in sp["segs"]:
+        pts.append(s[-1])
+    segs = []
+    for i in range(len(sp["segs"]) - 1, -1, -1):
+        s = sp["segs"][i]
+        to = pts[i]
+        segs.append(("l", to) if s[0] == "l" else ("c", s[2], s[1], to))
+    return dict(start=pts[-1], segs=segs, closed=sp["closed"])
+
+
+def recognise(it):
+    """Preset geometry for simple single-subpath items, else None."""
+    if len(it.subpaths) != 1:
+        return None
+    if it.do_stroke and any(v > 0 for v in it.dash[0]):
+        return None             # a preset starts its outline elsewhere: dash phase
+    sp = it.subpaths[0]
+    if it.cliprect is not None:
+        if is_axis_rect(sp) and it.do_fill:
+            # a filled rectangle cut by the clip rectangle is still a rectangle
+            if not it.do_stroke:
+                return ("rect", intersect(it.geom, it.cliprect))
+            # fill and stroke in one opaque colour with miter joins paint the
+            # rectangle grown by half the line width (pgfplots heatmap cells)
+            if solid_rect(it):
+                e = it.lw / 2
+                x0, y0, x1, y1 = it.geom
+                return ("rect", intersect((x0 - e, y0 - e, x1 + e, y1 + e), it.cliprect))
+        if not inside(it.geom, it.cliprect, 0.01):
+            return None
+        # Only the stroke's outer half-width crosses the clip edge: draw the
+        # path unclipped (differs by at most half a line width at the edge).
+        it.cliprect = None
+    segs = sp["segs"]
+    x0, y0, x1, y1 = it.geom
+    w, h = x1 - x0, y1 - y0
+    tol = 0.02 + 0.002 * max(w, h)
+    if (sp["closed"] or (it.do_fill and not it.do_stroke)) and is_axis_rect(sp):
+        return ("rect", None)
+    if len(segs) == 1 and segs[0][0] == "l" and not sp["closed"] and not it.do_fill:
+        return ("line", (sp["start"], segs[0][1]))
+    if not sp["closed"] and it.do_stroke:
+        return None
+    curves = [s for s in segs if s[0] == "c"]
+    lines = [s for s in segs if s[0] == "l"]
+    pts = [sp["start"]] + [s[-1] for s in segs]
+    if len(curves) == 4 and not [l for l in lines if
+                                 math.dist(l[1], pts[pts.index(l[1]) - 1]) > tol]:
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        ends = {(round(p[0] - cx, 1), round(p[1] - cy, 1)) for p in pts}
+        want = {(0.0, round(y0 - cy, 1)), (round(x1 - cx, 1), 0.0), (0.0, round(y1 - cy, 1)),
+                (round(x0 - cx, 1), 0.0)}
+        if ends == want or ends <= {(round(a, 1), round(b, 1)) for a, b in want} and len(ends) == 4:
+            if ellipse_like(sp, (x0, y0, x1, y1), tol):
+                return ("ellipse", None)
+    if len(curves) == 4 and len(lines) in (3, 4):
+        r = rounded_radius(sp, (x0, y0, x1, y1), tol)
+        if r is not None:
+            adj = int(round(min(50000, r / max(min(w, h), 1e-9) * 100000)))
+            return ("roundRect", adj)
+    return None
+
+
+def ellipse_like(sp, box, tol):
+    x0, y0, x1, y1 = box
+    rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+    cx, cy = x0 + rx, y0 + ry
+    if rx < 1e-6 or ry < 1e-6:
+        return False
+    for p in flatten(sp, 8):
+        d = ((p[0] - cx) / rx) ** 2 + ((p[1] - cy) / ry) ** 2
+        if abs(d - 1) > 0.02:
+            return False
+    return True
+
+
+def rounded_radius(sp, box, tol):
+    x0, y0, x1, y1 = box
+    cur = sp["start"]
+    radii = []
+    for s in sp["segs"]:
+        if s[0] == "l":
+            if abs(s[1][0] - cur[0]) > tol and abs(s[1][1] - cur[1]) > tol:
+                return None
+        else:
+            dx, dy = abs(s[3][0] - cur[0]), abs(s[3][1] - cur[1])
+            if abs(dx - dy) > tol:
+                return None
+            radii.append(dx)
+            # the corner control point must be near a bbox corner direction
+            for q in (cur, s[3]):
+                if not (abs(q[0] - x0) < tol or abs(q[0] - x1) < tol
+                        or abs(q[1] - y0) < tol or abs(q[1] - y1) < tol):
+                    return None
+        cur = s[-1]
+    if not radii or max(radii) - min(radii) > tol:
+        return None
+    r = sum(radii) / len(radii)
+    # check against the flattened outline of a true rounded rectangle
+    for p in flatten(sp, 6):
+        if not (x0 - tol <= p[0] <= x1 + tol and y0 - tol <= p[1] <= y1 + tol):
+            return None
+    return r
+
+
+def split_disjoint(it):
+    """Separate items for subpaths that are painted apart (e.g. bar charts).
+
+    Only when every pair of subpaths is apart, including the stroke width, so
+    painting them one by one gives the same pixels; dash patterns restart at
+    each subpath in PDF anyway.
+    """
+    if len(it.subpaths) < 2 or len(it.subpaths) > 2000:
+        return [it]
+    e = it.lw / 2 * 1.5 if it.do_stroke else 0
+    boxes = []
+    for poly in it.polys:
+        x0, y0, x1, y1 = bbox_of(poly)
+        boxes.append((x0 - e, y0 - e, x1 + e, y1 + e))
+    order = sorted(range(len(boxes)), key=lambda i: boxes[i][0])
+    for a, i in enumerate(order):
+        for j in order[a + 1:]:
+            if boxes[j][0] >= boxes[i][2]:
+                break
+            if overlaps(boxes[i], boxes[j], 0):
+                return [it]
+    out = []
+    for sp, poly in zip(it.subpaths, it.polys):
+        c = copy.copy(it)
+        c.subpaths, c.polys, c.reverse = [sp], [poly], None
+        c.geom = bbox_of(poly)
+        if it.cliprect is not None and inside(c.full_of(), it.cliprect, 0.01):
+            c.cliprect = None
+        out.append(c)
+    return out
+
+
+def shapes_for(it):
+    """Native shapes for one converted item (usually one)."""
+    parts = split_disjoint(it)
+    if len(parts) > 1:
+        return [sh for p in parts for sh in shapes_for(p)]
+    rec = recognise(it)
+    name = "Freeform"
+    if rec is not None:
+        kind, extra = rec
+        if kind == "line":
+            return [Shape(it, "line", it.geom, False, True, line=extra, name="Line")]
+        if kind == "rect" and extra is not None:          # clipped rectangle
+            sh = Shape(it, "rect", extra, True, False, name="Rectangle")
+            return [sh]
+        return [Shape(it, kind, it.geom, it.do_fill, it.do_stroke, adj=extra,
+                      name={"rect": "Rectangle", "roundRect": "Rounded Rectangle",
+                            "ellipse": "Oval"}[kind])]
+    out = []
+    subs = []
+    for i, sp in enumerate(it.subpaths):
+        if getattr(it, "reverse", None) and it.reverse[i]:
+            sp = reversed_sub(sp)
+        subs.append(sp)
+    if it.cliprect is None:
+        geom = [(sp["start"], sp["segs"], sp["closed"]) for sp in subs]
+        return [Shape(it, "custom", it.geom, it.do_fill, it.do_stroke, geom=geom, name=name)]
+    r = it.cliprect
+    if it.do_fill:
+        geom = []
+        for sp in subs:
+            poly = clip_polygon(flatten(sp), r)
+            if len(poly) >= 3:
+                geom.append((poly[0], [("l", p) for p in poly[1:]], True))
+        if geom:
+            box = bbox_of([g[0] for g in geom] + [s[1] for g in geom for s in g[1]])
+            out.append(Shape(it, "custom", box, True, False, geom=geom, name=name))
+    if it.do_stroke:
+        geom = []
+        for sp in subs:
+            pts = flatten(sp)
+            if sp["closed"]:
+                pts = pts + [pts[0]]
+            for piece in clip_polyline(pts, r):
+                geom.append((piece[0], [("l", p) for p in piece[1:]], False))
+        if geom:
+            box = bbox_of([g[0] for g in geom] + [s[1] for g in geom for s in g[1]])
+            out.append(Shape(it, "custom", box, False, True, geom=geom, name=name))
+    return out
+
+
+def add_vector_shapes(slide, plan, k, after=None, group=True):
+    """Add the plan's shapes to the slide, directly above `after`.
+
+    k: slide points per PDF point.  `after` is the background picture's
+    shape (default: the shape named "Slide graphics", else the back of the
+    z-order).  Shapes keep PDF painting order; shapes whose bounding boxes
+    touch (within CLUSTER_GAP pt) form one group, so a whole diagram or plot
+    moves as one.  Returns the number of native shapes added.
+    """
+    tree = slide.shapes._spTree
+    if after is None:
+        after = next((s for s in slide.shapes if s.name == "Slide graphics"), None)
+    anchor = after._element if after is not None else tree[1]   # after grpSpPr
+    ids = [int(v) for v in tree.xpath(".//p:cNvPr/@id")] or [1]
+    next_id = [max(ids) + 1]
+
+    def new_id():
+        next_id[0] += 1
+        return next_id[0] - 1
+
+    items = plan.converted
+    shapes = [shapes_for(it) for it in items]
+    # clusters by bbox proximity (union-find)
+    n = len(items)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    boxes = [it.bbox for it in items]
+    order = sorted(range(n), key=lambda i: boxes[i][0])
+    for a_i, i in enumerate(order):               # sweep on x
+        bi = boxes[i]
+        for j in order[a_i + 1:]:
+            bj = boxes[j]
+            if bj[0] > bi[2] + CLUSTER_GAP:
+                break
+            if bj[1] <= bi[3] + CLUSTER_GAP and bi[1] <= bj[3] + CLUSTER_GAP:
+                parent[find(i)] = find(j)
+    clusters = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(i)
+    count = 0
+    pos = anchor
+    gnum = 0
+    for root in sorted(clusters, key=lambda r: min(clusters[r])):
+        members = sorted(clusters[root])
+        els = []
+        a = 0
+        while a < len(members):
+            run = arrow_run(items, members, a) if group else 1
+            part = [shape_xml(sh, k, new_id()) for i in members[a:a + run]
+                    for sh in shapes[i]]
+            count += len(part)
+            if run > 1 and len(part) > 1:
+                g = group_el(part, new_id(), "Arrow")
+                els.append((g, group_box(part)))
+            else:
+                els.extend(part)
+            a += run
+        if not els:
+            continue
+        if group and len(els) > 1:
+            gnum += 1
+            g = group_el(els, new_id(), f"Graphic {gnum}")
+            pos.addnext(g)
+            pos = g
+        else:
+            for el, _ in els:
+                pos.addnext(el)
+                pos = el
+    return count
+
+
+def arrow_run(items, members, a):
+    """1 + number of arrow tips painted right after an open line at members[a].
+
+    TikZ draws an arrow as the (shortened) line followed by one filled path
+    per tip; grouping them lets the arrow move as one.  The tips stay exact
+    filled shapes rather than PowerPoint line ends, whose shapes and sizes
+    differ from TikZ's.
+    """
+    line = items[members[a]]
+    if (len(line.subpaths) != 1 or line.subpaths[0]["closed"] or not line.do_stroke
+            or line.do_fill):
+        return 1
+    sp = line.subpaths[0]
+    ends = [sp["start"], sp["segs"][-1][-1]]
+    run = 1
+    for b in members[a + 1:a + 3]:
+        if b != members[a] + run:
+            break
+        tip = items[b]
+        x0, y0, x1, y1 = tip.geom
+        size = max(x1 - x0, y1 - y0)
+        colour = tip.fill_rgb if tip.do_fill else tip.stroke_rgb
+        if (len(tip.subpaths) != 1 or size > max(8.0, 12 * line.lw)
+                or colour != line.stroke_rgb):
+            break
+        reach = 2 * line.lw + 0.5
+        if not any(x0 - reach <= ex <= x1 + reach and y0 - reach <= ey <= y1 + reach
+                   for ex, ey in ends):
+            break
+        run += 1
+    return run
+
+
+def group_box(els):
+    box = None
+    for _, b in els:
+        box = union(box, b)
+    return box
+
+
+def group_el(els, gid, name):
+    x0, y0, x1, y1 = group_box(els)
+    g = E("p:grpSp", None,
+          E("p:nvGrpSpPr", None, E("p:cNvPr", {"id": gid, "name": name}),
+            E("p:cNvGrpSpPr"), E("p:nvPr")),
+          E("p:grpSpPr", None,
+            E("a:xfrm", None, E("a:off", {"x": x0, "y": y0}),
+              E("a:ext", {"cx": x1 - x0, "cy": y1 - y0}),
+              E("a:chOff", {"x": x0, "y": y0}),
+              E("a:chExt", {"cx": x1 - x0, "cy": y1 - y0}))))
+    for el, _ in els:
+        g.append(el)
+    return g

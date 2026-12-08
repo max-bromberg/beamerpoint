@@ -1,0 +1,19 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{helvet}
+\beamertemplatenavigationsymbolsempty
+\setbeamercovered{transparent}
+\begin{document}
+\begin{frame}{Transparent overlays}
+\begin{itemize}
+  \item<1-> Always visible
+  \item<2-> Covered on slide 1 (transparent)
+  \item<3-> Covered on slides 1--2
+\end{itemize}
+\uncover<2>{Uncovered only on slide 2.}
+\only<3>{Only on slide 3.}
+\alert<2>{Alerted on slide 2.}
+\end{frame}
+\begin{frame}{Pause}
+First sentence. \pause Second sentence appears later.
+\end{frame}
+\end{document}

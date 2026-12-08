@@ -1,0 +1,23 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small,keywordstyle=\color{blue}\bfseries,commentstyle=\color{gray}\itshape,columns=fullflexible,keepspaces=true}
+\beamertemplatenavigationsymbolsempty
+\begin{document}
+\begin{frame}[fragile]{Verbatim}
+\begin{verbatim}
+def f(x):
+    if x > 0:
+        return x * 2   # double
+    return -x
+\end{verbatim}
+Inline \verb|a_b = {c}| code.
+\end{frame}
+\begin{frame}[fragile]{Listings}
+\begin{lstlisting}[language=Python]
+for i in range(10):
+    print(f"value {i}")  # comment
+while True:
+    break
+\end{lstlisting}
+\end{frame}
+\end{document}

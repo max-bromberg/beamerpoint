@@ -1,0 +1,15 @@
+__pycache__/
+*.egg-info/
+.venv/
+build/
+dist/
+tests/build/
+tests/out/
+*.pptx
+*.aux
+*.log
+*.nav
+*.out
+*.snm
+*.toc
+*.vrb

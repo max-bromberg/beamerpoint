@@ -1,0 +1,30 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{helvet}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\beamertemplatenavigationsymbolsempty
+\begin{document}
+\begin{frame}{TikZ nodes}
+\begin{tikzpicture}
+\node[draw,align=center,rounded corners] (a) at (0,0) {Stage 1\\Runs program B};
+\node[draw,align=center,text width=2.2cm] (b) at (4,0) {A node with automatic wrapping inside};
+\node[draw,align=left] (c) at (8,0) {left\\aligned\\three lines};
+\draw[->] (a) -- (b) node[midway,above] {edge};
+\node[rotate=45] at (2,-2) {rotated 45};
+\node[opacity=0.35,font=\Large] at (8,-2) {faded 35\%};
+\node[text=red,text opacity=0.6] at (5,-2.5) {red at 60\%};
+\end{tikzpicture}
+\end{frame}
+\begin{frame}{Rotated text and plots}
+\rotatebox{90}{Rotated by rotatebox}\quad
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=4.5cm,xlabel={Workers},ylabel={Throughput (relative)},legend pos=south east]
+\addplot coordinates {(1,1) (2,1.7) (4,2.1) (8,2.2)};
+\addlegendentry{$\alpha=1$}
+\addplot coordinates {(1,1) (2,1.4) (4,1.6) (8,1.6)};
+\addlegendentry{$\alpha=0.5$}
+\end{axis}
+\end{tikzpicture}
+\end{frame}
+\end{document}

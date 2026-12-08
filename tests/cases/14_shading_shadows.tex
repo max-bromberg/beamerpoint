@@ -1,0 +1,96 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+% Shadings, soft shadows, ball bullets, shaded blocks and pgfplots fills:
+% the graphics that must survive as exact vectors.
+\usepackage[T1]{fontenc}
+\usepackage{helvet}
+\usepackage{tikz}
+\usetikzlibrary{shadows,shadows.blur,arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{fillbetween}
+\usetheme{default}
+\setbeamertemplate{items}[ball]
+\setbeamertemplate{blocks}[rounded][shadow=true]
+\setbeamertemplate{navigation symbols}{}
+\definecolor{deep}{HTML}{1F3A5F}
+\definecolor{warm}{HTML}{E4572E}
+\setbeamercolor{block title}{bg=deep,fg=white}
+\setbeamercolor{block body}{bg=deep!8}
+\setbeamercolor{frametitle}{fg=white}
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip
+  \begin{tikzpicture}
+    \shade[top color=deep!70, bottom color=deep] (0,0) rectangle (\paperwidth,0.9cm);
+    \fill[warm] (0,0) rectangle (\paperwidth,0.06cm);
+    \node[anchor=west, text=white, font=\large\bfseries] at (0.4cm,0.48cm) {\insertframetitle};
+  \end{tikzpicture}}
+
+\begin{document}
+
+\begin{frame}{Shaded blocks and ball bullets}
+  \begin{columns}[T]
+    \column{0.48\textwidth}
+    \begin{itemize}
+      \item Ball bullets are radial shadings.
+      \item The title bar is an axial shading.
+      \item Blocks below carry soft shadows.
+    \end{itemize}
+    \column{0.48\textwidth}
+    \begin{block}{A shaded block}
+      Block bodies sit on a shadow drawn with a soft mask.
+    \end{block}
+    \begin{alertblock}{Second block}
+      Text over a coloured fill.
+    \end{alertblock}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{TikZ shadings and blurred shadows}
+  \centering
+  \begin{tikzpicture}[
+      box/.style={draw=deep, rounded corners=3pt, minimum width=2.4cm,
+                  minimum height=1cm, top color=white, bottom color=deep!15,
+                  blur shadow={shadow blur steps=6}, align=center},
+      ball/.style={circle, minimum size=1.3cm, ball color=warm, text=white,
+                   font=\bfseries},
+      flow/.style={-{Stealth[length=2.5mm]}, thick, draw=deep}]
+    \node[box] (a) {Parse\\input};
+    \node[box, right=1.2cm of a] (b) {Transform};
+    \node[ball, right=1.2cm of b] (c) {Emit};
+    \node[box, below=0.9cm of b, drop shadow] (d) {Cache\\result};
+    \draw[flow] (a) -- (b);
+    \draw[flow] (b) -- (c);
+    \draw[flow, dashed] (c) |- (d);
+    \draw[flow] (d) -| (a);
+    \shade[left color=deep, right color=warm, rounded corners] (-1,-3.2) rectangle (6.5,-2.8);
+    \shade[inner color=white, outer color=deep] (8,-1) circle (0.8);
+  \end{tikzpicture}
+\end{frame}
+
+\begin{frame}{Plots: confidence band and heatmap}
+  \begin{columns}[T]
+    \column{0.5\textwidth}
+    \begin{tikzpicture}
+      \begin{axis}[width=6cm, height=4.6cm, xlabel={Load}, ylabel={Latency (ms)},
+                   grid=major, grid style={gray!25}]
+        \addplot[name path=hi, draw=none, domain=0:10, samples=30] {0.12*x^2+2+0.4*x};
+        \addplot[name path=lo, draw=none, domain=0:10, samples=30] {0.12*x^2+2-0.2*x};
+        \addplot[warm!30] fill between[of=hi and lo];
+        \addplot[thick, warm, mark=*, mark size=1.2pt, domain=0:10, samples=11] {0.12*x^2+2+0.1*x};
+      \end{axis}
+    \end{tikzpicture}
+    \column{0.5\textwidth}
+    \begin{tikzpicture}
+      \begin{axis}[width=6cm, height=4.6cm, view={0}{90}, colorbar,
+                   colormap={blues}{color=(white) color=(deep)},
+                   xlabel={Buffer size}, ylabel={Workers}, enlargelimits=false]
+        \addplot[matrix plot*, point meta=explicit, mesh/cols=6] table[meta=z, row sep=\\] {
+          x y z\\
+          1 1 0.9\\ 2 1 0.5\\ 3 1 0.2\\ 4 1 0.1\\ 5 1 0.0\\ 6 1 0.0\\ 1 2 0.95\\ 2 2 0.7\\ 3 2 0.4\\ 4 2 0.2\\ 5 2 0.1\\ 6 2 0.0\\ 1 3 0.97\\ 2 3 0.8\\ 3 3 0.6\\ 4 3 0.4\\ 5 3 0.2\\ 6 3 0.1\\
+        };
+      \end{axis}
+    \end{tikzpicture}
+  \end{columns}
+\end{frame}
+
+\end{document}
