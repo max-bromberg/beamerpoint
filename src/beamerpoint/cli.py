@@ -37,6 +37,30 @@ def compile_tex(tex, engine, build_dir, cwd):
     return pdf
 
 
+def report_leftovers(report):
+    """Print what stayed a picture on each slide (--shapes), and why."""
+    total, kinds, native = 0, {}, 0
+    for n, rep in enumerate(report, start=1):
+        native += rep.get("native_shapes") or 0
+        left = rep.get("leftovers") or []
+        if rep.get("fallback"):
+            print(f"slide {n}: blend mode or unreadable content: single background picture")
+        if not left:
+            continue
+        total += len(left)
+        parts = []
+        for l in left:
+            parts.append(f"{l['name']} (" + ", ".join(
+                f"{r} {c}" for r, c in l["reasons"].items()) + ")")
+            for r, c in l["reasons"].items():
+                kinds[r] = kinds.get(r, 0) + c
+        print(f"slide {n}: {len(left)} picture(s): " + "; ".join(parts))
+    print(f"{native} native shapes; {total} pictures"
+          + (" holding: " + ", ".join(f"{r} {c}" for r, c in
+                                      sorted(kinds.items(), key=lambda kv: -kv[1]))
+             if kinds else ""))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="beamerpoint",
@@ -100,6 +124,8 @@ def main(argv=None):
                               links=not a.no_links, breaks=a.breaks, shapes=a.shapes,
                               layouts=not a.no_layouts, workdir=str(work))
         print(f"wrote {out}: {len(prs.slides)} slides")
+        if a.shapes:
+            report_leftovers(report)
 
         problems = [] if a.no_check else check(prs, report)
         if a.compare:

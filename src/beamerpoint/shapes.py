@@ -1,36 +1,45 @@
 """Native PowerPoint shapes for the vector graphics of a PDF page.
 
-Works on the text-free copy of the document (the converter's `bare`):
+Works on the text-free copy of the document (the converter's `bare`).
+Layered model (what the converter uses):
 
-    repeated = repeated_paths(bare)          # once, before stripping any page
-    for each page n:
-        plan = strip_vectors(bare[n], repeated)  # converted paths are removed
-                                                 # from bare[n] (in place)
-        ... render bare[n] (or remaining_pdf(bare[n])) as the background ...
-        add_vector_shapes(slide, plan, k)    # right after the background,
-                                             # before text and link hotspots
+    repeated = repeated_paths(bare)          # once, before planning any page
+    plans = [plan_layers(bare[n], repeated) for each page n]
+    for plan in plans:
+        isolate_layers(plan)                 # appends one page per picture layer
+    pictures = svg.layer_pictures(bare, [L.page for picture layers L])
+    for each layer L of plan.layers, bottom to top:
+        "shapes":  insert_shapes(...)        # native shapes, in painting order
+        "picture": a cropped picture of the kept items (SVG + PNG)
+        "image":   image_picture(...)        # a raster image as a plain picture
+
+Single-background model (strip_vectors): converted paths are removed from the
+page in place, the rest is rendered as one picture under all native shapes.
 
 How it works.  Content streams are interpreted directly (not via
-get_drawings), so every path-painting operator is known exactly, with its
+get_drawings), so every painting operator is known exactly, with its
 graphics state, clip and painting order.  Form XObjects that paint like inline
-content are followed.  Converted operators are replaced by `n` (end the path
-without painting; a pending clip still applies); forms holding converted paths
-are copied first, so other users of the form are unaffected.  Whatever is
-rendered from the page afterwards holds exactly the graphics not converted.
+content are followed.  To keep an operator from painting, paths become `n`
+(end the path without painting; a pending clip still applies), shadings,
+images and forms are removed and glyphs made invisible; forms holding such
+operators are copied first, so other users of the form are unaffected.  So a
+page can be rendered with exactly a chosen subset of its painting operators.
 
 Converted: fills and strokes in DeviceGray/RGB/CMYK (or ICC/Cal equivalents)
 with constant opacity and normal blending, unclipped or under rectangular
-clips (fills are clipped geometrically).  Kept in the background: shadings,
+clips (fills are clipped geometrically).  Kept as pictures: shadings,
 images, forms that are transparency groups with group alpha/knockout, paths
 with soft masks (shadows) or blend modes, pattern fills, paths under
 non-rectangular clips they cross, strokes cut by a clip, fills whose winding
-PowerPoint could not reproduce, paths repeated on most pages (theme chrome),
-and anything painted under a kept item.
+PowerPoint could not reproduce, and paths repeated on most pages (theme
+chrome).
 
-Painting order is kept exactly: native shapes all sit above the background
-picture, so a path is converted only if no kept item painted later visibly
-overlaps it (bounding boxes first, then a with/without render of the kept
-item to get its real footprint).
+Painting order is kept exactly.  In the layered model every item lies above
+all earlier items it overlaps (bounding boxes; the boxes of shadings, forms
+and glyphs are measured by rendering them alone), and kept items that touch
+share a picture.  Pages with blend modes fall back to the single-background
+model, where a path is converted only if no kept item painted later visibly
+overlaps it.
 """
 import copy
 import math
@@ -40,6 +49,7 @@ from lxml import etree
 from pptx.oxml.ns import qn
 
 __all__ = ["repeated_paths", "strip_vectors", "remaining_pdf", "add_vector_shapes", "VectorPlan",
+           "plan_layers", "isolate_layers", "insert_shapes", "image_picture", "Layer",
            "interpret", "rewrite", "suppressible"]
 
 EMU_PER_PT = 12700
@@ -426,6 +436,7 @@ class State:
         self.join = 0
         self.miter = 10.0
         self.dash = ([], 0.0)
+        self.tr = 0                     # text rendering mode
         self.clips = []                 # list of dict(bbox, rect, poly)
         self.gs = ()                    # ExtGState dicts applied (identity)
         self.fpat = self.spat = None    # pattern colour (identity)
@@ -485,7 +496,8 @@ class Item:
         self.op_index = op_index
         self.convert = False
         self.why = kind
-        self.ident = None         # exact identity of the operation (see op_ident)
+        self.sig = (kind, tuple(round(v, 1) for v in bbox)) if bbox else None
+        self.ident = None         # exact identity of the operation (state_ident etc.)
 
 
 class PathItem(Item):
@@ -630,12 +642,16 @@ def run_stream(sid, st, streams, items, page_bbox, active):
             b = intersect(b, c["bbox"]) if b else None
         return b
 
-    def keep(kind, bbox, idx, ident=None):
+    def keep(kind, bbox, idx, ident=None, **extra):
         if bbox is not None:
             it = Item(kind, bbox, idx)
             it.stream = sid
             it.ident = ident
+            it.smask, it.blend, it.ca, it.tr = st.smask, st.blend, st.ca, st.tr
+            it.clips = st.clips
+            it.__dict__.update(extra)
             items.append(it)
+            return it
 
     tm = tlm = None                 # text (line) matrix; None: not known exactly
 
@@ -787,7 +803,7 @@ def run_stream(sid, st, streams, items, page_bbox, active):
                     corners = [pt(0, 0), pt(1, 0), pt(0, 1), pt(1, 1)]
                     b = clip_bbox()
                     keep("image", intersect(bbox_of(corners), b) if b else None, idx,
-                         ("image", res_id(xo), state_ident(st)))
+                         ("image", res_id(xo), state_ident(st)), ctm=st.ctm, xobj=xo)
                 elif inlinable(xo, st, active):
                     run_form(sid, idx, xo, st, streams, items, page_bbox, active)
                 else:
@@ -942,16 +958,24 @@ def is_axis_rect(sub, tol=0.02):
 
 # ================================================================ decisions
 class VectorPlan:
-    """Result of strip_vectors: converted items and statistics."""
+    """Result of strip_vectors/plan_layers: converted items and statistics."""
 
     def __init__(self, page, items, counts):
         self.page_rect = page.rect
         self.items = items
         self.converted = [it for it in items if it.convert]
         self.counts = counts
+        self.layers = None        # plan_layers(): stacking layers, bottom to top
+        self.fallback = False     # plan_layers() used the single-background model
 
     def __repr__(self):
         return f"VectorPlan({len(self.converted)} converted, kept: {self.counts})"
+
+    def leftovers(self):
+        """What is not a native shape, one entry per picture/image layer:
+        dict(kind, reasons {why: count}, bbox)."""
+        return [dict(kind=L.kind, reasons=L.reasons(), bbox=L.bbox)
+                for L in self.layers or [] if L.kind != "shapes"]
 
 
 def eligible(it):
@@ -1068,39 +1092,39 @@ def repeated_paths(pages, min_share=0.5, min_pages=3):
 
     Pass the result to strip_vectors(..., repeated=...) so the logo, title-bar
     highlights and footline decoration stay in the background picture instead
-    of becoming loose shapes on every slide.
+    of becoming loose shapes on every slide.  Kept items (shadings, images)
+    drawn at the same place on many pages are included too, as (kind, box):
+    plan_layers() puts them in theme-chrome pictures.
     """
     pages = list(pages)
     count = {}
     for page in pages:
         _, items = interpret(page)
-        for sig in {it.sig for it in items if it.kind == "path"}:
+        for sig in {it.sig for it in items if it.sig is not None}:
             count[sig] = count.get(sig, 0) + 1
     need = max(min_pages, min_share * len(pages))
     return {sig for sig, c in count.items() if c >= need}
 
 
-def strip_vectors(page, repeated=frozenset(), exact_overlap=True):
-    """Analyse a text-free page, remove what becomes native shapes.
-
-    The page (and any form XObject holding converted paths, via private
-    copies) is rewritten so that converted path-painting operators become
-    `n`; rendering the page afterwards gives the background without them.
-    `repeated`: signatures from repeated_paths(); those paths stay in the
-    background.  exact_overlap: when a kept item's bounding box overlaps a
-    candidate path, render the page with and without the kept item to see
-    whether it really paints there (soft-mask shadows have loose boxes).
-    Returns a VectorPlan for add_vector_shapes.
-    """
+def _one_stream(page):
+    """Merge a page's content streams into one (ops are addressed by offset)."""
     doc = page.parent
     xrefs = page.get_contents()
-    if len(xrefs) > 1:                              # one content stream
+    if len(xrefs) > 1:
         doc.update_stream(xrefs[0], page.read_contents())
         page.set_contents(xrefs[0])
-    streams, items = interpret(page)
+
+
+def _decide(items, repeated, under=None):
+    """Mark convertible paths (it.convert) and give kept items a reason (it.why).
+
+    under: None for the layered model (painting order is reproduced exactly,
+    so nothing blocks a conversion), or a function (path, [kept items painted
+    later]) -> bool for the single-background model, where a path painted
+    under a kept item must stay in the background too.
+    Returns {reason: count} for the kept items.
+    """
     reasons = {}
-    fp = Footprints(page, streams) if exact_overlap else None
-    # reverse sweep: convert only if nothing kept later overlaps it
     kept_after = []
     for it in reversed(items):
         if it.kind != "path":
@@ -1110,61 +1134,294 @@ def strip_vectors(page, repeated=frozenset(), exact_overlap=True):
         else:
             it.reverse = None
             why = eligible(it)
-            if why is None and any(overlaps(it.bbox, b.bbox) and
-                                   (fp is None or fp.touches(b, it.bbox))
-                                   for b in kept_after):
+            if why is None and under is not None and under(it, kept_after):
                 why = "under background item"
         if why is None:
             it.convert = True
         else:
+            it.convert = False
             it.why = why
             if why != "empty":
                 kept_after.append(it)
             reasons[why] = reasons.get(why, 0) + 1
+    return reasons
+
+
+def strip_vectors(page, repeated=frozenset(), exact_overlap=True):
+    """Analyse a text-free page, remove what becomes native shapes.
+
+    The single-background model: native shapes all go above one picture of
+    everything else (see plan_layers() for the layered model).  The page (and
+    any form XObject holding converted paths, via private copies) is
+    rewritten so that converted path-painting operators become `n`;
+    rendering the page afterwards gives the background without them.
+    `repeated`: signatures from repeated_paths(); those paths stay in the
+    background.  exact_overlap: when a kept item's bounding box overlaps a
+    candidate path, render the page with and without the kept item to see
+    whether it really paints there (soft-mask shadows have loose boxes).
+    Returns a VectorPlan for add_vector_shapes.
+    """
+    _one_stream(page)
+    streams, items = interpret(page)
+    fp = Footprints(page, streams) if exact_overlap else None
+
+    def under(it, kept_after):
+        return any(overlaps(it.bbox, b.bbox) and (fp is None or fp.touches(b, it.bbox))
+                   for b in kept_after)
+
+    reasons = _decide(items, repeated, under)
     rewrite(page, streams, [it for it in items if it.convert])
     return VectorPlan(page, items, reasons)
 
 
-def apply_edits(data, edits):
-    out, pos = [], 0
-    for s, e, rep in sorted(edits):
-        out += [data[pos:s], rep]
-        pos = e
-    out.append(data[pos:])
-    return b"".join(out)
+# ============================================================ stacking layers
+BACKDROP_SHARE = 0.5      # a kept item covering this share of the page is a backdrop
+MERGE_GAP = 0.5           # pt: kept items this close (and in one z-band) share a picture
+TIGHTEN_AREA = 400        # pt^2: loose kept boxes larger than this are measured
+
+
+class Layer:
+    """One z-position of the slide: native shapes, a picture of kept items, or
+    a raster image that becomes a native picture.  `items` in painting order."""
+
+    def __init__(self, kind, chrome=False, backdrop=False):
+        self.kind = kind          # "shapes" | "picture" | "image"
+        self.items = []
+        self.chrome = chrome      # only theme chrome (repeated on many pages)
+        self.backdrop = backdrop  # holds a page-size item
+        self.page = None          # page number of its isolated copy (isolate_layers)
+
+    @property
+    def bbox(self):
+        box = None
+        for it in self.items:
+            box = union(box, it.box)
+        return box
+
+    def reasons(self):
+        out = {}
+        for it in self.items:
+            out[it.why] = out.get(it.why, 0) + 1
+        return out
+
+    def __repr__(self):
+        return f"Layer({self.kind}, {len(self.items)} items)"
+
+
+def plan_layers(page, repeated=frozenset()):
+    """The layered model: analyse a text-free page into stacking layers.
+
+    Every painting operation is either converted to a native shape or kept.
+    Kept items are grouped into pictures placed at their exact z-position
+    among the native shapes, so a converted path is never blocked by a kept
+    item painted later.  Raster images that PowerPoint can show as they are
+    get their own "image" layer (see native_image()).
+
+    The page itself is not modified (except that several content streams are
+    merged into one).  Use isolate_layers() to get one page per picture layer.
+    Pages with non-normal blend modes (which mix with whatever is below them)
+    or unparsable operators fall back to the single-background model: one
+    picture of all kept items at the bottom, and only paths that no kept item
+    paints over are converted.  Returns a VectorPlan with .layers.
+    """
+    _one_stream(page)
+    streams, items = interpret(page)
+    fallback = any(it.kind == "unparsed" or getattr(it, "blend", False) for it in items)
+    if fallback:
+        fp = Footprints(page, streams)
+
+        def under(it, kept_after):
+            return any(overlaps(it.bbox, b.bbox) and fp.touches(b, it.bbox)
+                       for b in kept_after)
+
+        reasons = _decide(items, repeated, under)
+        pic, shp = Layer("picture"), Layer("shapes")
+        for it in items:
+            it.box = it.bbox
+            (shp if it.convert else pic).items.append(it)
+        layers = [l for l in (pic, shp) if l.items]
+    else:
+        reasons = _decide(items, repeated)
+        plan_bg = _page_fill(items, page.rect)
+        doc, pno = page.parent, page.number
+        _tighten(page, streams, items)
+        page = doc[pno]                         # page objects go stale on page edits
+        layers = build_layers(items, page.rect, repeated)
+    plan = VectorPlan(page, items, reasons)
+    plan.streams, plan.layers, plan.fallback = streams, layers, fallback
+    plan.background = None if fallback else plan_bg
+    plan.page_no, plan.doc = page.number, page.parent
+    return plan
+
+
+def _page_fill(items, rect):
+    """The slide background colour, if the page starts with an opaque solid
+    fill covering it (Beamer paints a white page first).  That fill, and
+    anything before it, is taken out of the layers (marked .background)."""
+    for i in range(len(items) - 1, -1, -1):
+        it = items[i]
+        if (it.kind == "path" and it.do_fill and not it.do_stroke and it.fill_rgb is not None
+                and it.ca >= 0.999 and not it.smask and not it.blend
+                and len(it.subpaths) == 1 and is_axis_rect(it.subpaths[0])
+                and inside((rect.x0, rect.y0, rect.x1, rect.y1), it.bbox, 0.01)
+                and eligible(it) is None):
+            for o in items[:i + 1]:
+                o.background, o.convert = True, False
+                o.why = "slide background"
+            return it.fill_rgb
+    return None
+
+
+def build_layers(items, page_rect, repeated=frozenset()):
+    """Assign items (with .convert, .box) to layers, bottom to top.
+
+    An item must lie above every earlier item it overlaps; items that do not
+    overlap may be reordered freely.  Each item goes into the lowest layer of
+    its kind that keeps this true (so the slide has few layers), and a kept
+    item joins a picture only if it overlaps or touches the picture's box
+    (so separate objects stay separate pictures).  Page-size backdrops and
+    theme chrome get pictures of their own.
+    """
+    page_area = page_rect.width * page_rect.height
+    layers = []
+    for it in items:
+        box = getattr(it, "box", None)
+        if box is None or (it.kind == "path" and it.empty) or getattr(it, "background", False):
+            continue
+        h = -1
+        for i in range(len(layers) - 1, -1, -1):
+            if any(overlaps(box, o.box) for o in layers[i].items):
+                h = i
+                break
+        if it.convert:
+            kind = "shapes"
+        elif getattr(it, "native", False):
+            kind = "image"
+        else:
+            kind = "picture"
+        area = (box[2] - box[0]) * (box[3] - box[1])
+        backdrop = kind == "picture" and area >= BACKDROP_SHARE * page_area
+        chrome = it.why == "repeated on many pages" or it.sig in repeated
+        target = None
+        for i in range(max(h, 0), len(layers)):
+            L = layers[i]
+            if L.kind != kind or kind == "image":
+                continue
+            if kind == "shapes":
+                target = L
+                break
+            if L.chrome != chrome or L.backdrop != backdrop:
+                continue
+            if overlaps(grow(box, MERGE_GAP), L.bbox, 0):
+                target = L
+                break
+        if target is None:
+            target = Layer(kind, chrome=chrome, backdrop=backdrop)
+            layers.insert(h + 1, target)
+        target.items.append(it)
+    return layers
+
+
+def grow(b, d):
+    return (b[0] - d, b[1] - d, b[2] + d, b[3] + d)
+
+
+def _tighten(page, streams, items):
+    """Give every item a box (.box) for overlap tests.
+
+    Paths and images have exact boxes.  Shadings, forms and glyphs only know
+    their clip's box (often the whole page), so those are rendered alone and
+    measured.  An item that paints nothing gets box None.
+    """
+    loose = [it for it in items if not it.convert and not getattr(it, "background", False)
+             and it.kind in
+             ("shading", "form", "text", "text-path")
+             and (it.bbox[2] - it.bbox[0]) * (it.bbox[3] - it.bbox[1]) > TIGHTEN_AREA]
+    for it in items:
+        it.box = None if (it.kind == "path" and it.empty) else it.bbox
+        if it.convert:      # a shape drawn unclipped may reach half a line width further
+            it.box = grow(it.bbox, it.ext)
+        if it.kind == "image" and not it.convert:
+            it.why = "raster image"
+            reason = native_image(it, page.parent)
+            it.native = reason is None
+            if reason:
+                it.why = f"raster image ({reason})"
+    if not loose:
+        return
+    doc, pno = page.parent, page.number
+    doc.fullcopy_page(pno)
+    page, scratch = doc[pno], doc[-1]
+    try:
+        for it in loose:
+            rewrite(page, streams, [o for o in items if o is not it], target=scratch)
+            x0, y0, x1, y1 = it.bbox
+            clip = (scratch.rect & (x0 - 1, y0 - 1, x1 + 1, y1 + 1))
+            it.box = alpha_bbox(scratch, clip, Footprints.ZOOM)
+    finally:
+        doc.delete_page(scratch.number)
+
+
+def alpha_bbox(page, clip=None, zoom=4):
+    """Bounding box (pt) of what a page paints, from a transparent render."""
+    import pymupdf
+    from PIL import Image
+    pm = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=True,
+                         annots=False)
+    if pm.width == 0 or pm.height == 0:
+        return None
+    im = Image.frombytes("RGBA", (pm.width, pm.height), pm.samples)
+    b = im.getchannel("A").getbbox()
+    if b is None:
+        return None
+    ox, oy = pm.x / zoom, pm.y / zoom
+    return (ox + (b[0] - 1) / zoom, oy + (b[1] - 1) / zoom,
+            ox + (b[2] + 1) / zoom, oy + (b[3] + 1) / zoom)
+
+
+def isolate_layers(plan):
+    """Append to the plan's document one page per picture layer, painting
+    only that layer's items (everything else suppressed; graphics state,
+    clips and soft masks intact), and set layer.page to its page number.
+    Export those pages (svg.layer_pictures) to get the layers' pictures."""
+    doc = plan.doc
+    for L in plan.layers:
+        if L.kind != "picture":
+            continue
+        mine = set(map(id, L.items))
+        doc.fullcopy_page(plan.page_no)
+        page, copy = doc[plan.page_no], doc[-1]
+        rewrite(page, plan.streams, [it for it in plan.items if id(it) not in mine],
+                target=copy)
+        L.page = copy.number
 
 
 def suppress_edit(stream, it):
-    """(start, end, replacement) that keeps item `it` from painting, leaving
-    every other effect of the operation (clips, text position) intact."""
+    """(start, end, replacement) that keeps item `it` from painting."""
     _, _, s, e, os_ = stream.ops[it.op_index]
     if it.kind in ("path", "text-path"):
-        return s, e, b" n "                      # end path; a pending clip applies
-    if it.kind == "text":                         # invisible text keeps the advance
+        return (s, e, b" n ")                   # a pending clip still applies
+    if it.kind == "text":                       # invisible, but advances and clips
         tr = getattr(it, "tr", 0)
-        return os_, e, b" %d Tr %s %d Tr " % (7 if tr >= 4 else 3, stream.data[os_:e], tr)
-    if it.kind in ("shading", "image", "form"):
-        return os_, e, b" "
-    raise ValueError(f"cannot suppress a {it.kind!r} item")
+        return (os_, e, b" %d Tr " % (7 if tr >= 4 else 3) + stream.data[os_:e]
+                + b" %d Tr " % tr)
+    return (os_, e, b" ")                       # sh, Do, inline image
 
 
-def suppressible(it):
-    return it.kind in ("path", "text-path", "text", "shading", "image", "form")
-
-
-def rewrite(page, streams, converted):
-    """Stop the given items (converted paths, or any suppressible() items)
-    from painting: path painting operators become `n`, text becomes
-    invisible, shadings and XObjects are dropped.
+def rewrite(page, streams, items, target=None):
+    """Keep `items` from painting: paths become `n`, other operators are
+    removed (glyphs are made invisible).
 
     A form XObject that holds such items is copied (it may be used
     elsewhere), the copy is edited, and its caller is pointed at the copy
     under a new resource name.  Adding a name to a shared resource
-    dictionary does not affect anybody else.
+    dictionary does not affect anybody else.  target: write the result into
+    this page (a fullcopy_page() of `page`) instead of `page` itself.
     """
     doc = page.parent
+    target = page if target is None else target
     edits = {}
-    for it in converted:
+    for it in items:
         edits.setdefault(it.stream, []).append(suppress_edit(streams[it.stream], it))
     need = set(edits)
     for sid in list(need):
@@ -1176,26 +1433,106 @@ def rewrite(page, streams, converted):
         stream = streams[sid]
         data = apply_edits(stream.data, edits.get(sid, []))
         if sid == 0:
-            doc.update_stream(page.get_contents()[0], data)
-            target = page.xref
+            doc.update_stream(target.get_contents()[0], data)
+            new = target.xref
         else:
             new = doc.get_new_xref()
             doc.update_object(new, doc.xref_object(stream.xref, compressed=True))
             for key in ("Filter", "DecodeParms"):
                 doc.xref_set_key(new, key, "null")
             doc.update_stream(new, data)
-            target = new
         for name, x in pending.get(sid, []):
             owner = stream.res.xref
             if sid and owner == stream.xref:
-                owner = target                  # resources live in the form copy
+                owner = new                     # resources live in the form copy
+            elif owner == page.xref:
+                owner = target.xref
             set_xobject(doc, owner, name, x)
         if sid:
-            name = f"PPTXv{target}"
-            pending.setdefault(stream.parent, []).append((name, target))
+            name = f"PPTXv{new}"
+            pending.setdefault(stream.parent, []).append((name, new))
             _, _, s, e, os_ = streams[stream.parent].ops[stream.call]
             edits.setdefault(stream.parent, []).append(
                 (os_, e, f" /{name} Do ".encode()))
+
+
+def apply_edits(data, edits):
+    out, pos = [], 0
+    for s, e, rep in sorted(edits):
+        out += [data[pos:s], rep]
+        pos = e
+    out.append(data[pos:])
+    return b"".join(out)
+
+
+def suppressible(it):
+    """Can rewrite() keep this item from painting?"""
+    return it.kind in ("path", "text-path", "text", "shading", "image", "form")
+
+
+# ============================================================== raster images
+def native_image(it, doc):
+    """None if image item `it` can be a plain PowerPoint picture with its own
+    pixels (no skew, not cut by a clip, normal blending, no soft mask in the
+    graphics state, not a stencil mask or colour-key mask), else the reason."""
+    xo = it.xobj
+    if it.smask:
+        return "soft mask"
+    if it.blend:
+        return "blend mode"
+    if xo.get("ImageMask") is True:
+        return "stencil mask"
+    if isinstance(xo.get("Mask"), list):
+        return "colour-key mask"
+    a, b, c, d = it.ctm[:4]
+    if abs(a * c + b * d) > 1e-6 * max(a * a + b * b, c * c + d * d, 1e-12):
+        return "skewed"
+    corners = [apply(it.ctm, x, y) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))]
+    full = bbox_of(corners)
+    for cl in it.clips:
+        if cl["rect"]:
+            if not inside(full, cl["bbox"], 0.01):
+                return "cropped by a clip"
+        elif not inside_clip(full, cl):
+            return "cropped by a clip"
+    if xo.get("__xref__") is None:
+        return "no image object"
+    return None
+
+
+def image_picture(it, doc):
+    """(image bytes, extension, (cx, cy), (w, h), rotation deg clockwise, flipH)
+    for a native image item, in PDF points of the page."""
+    import pymupdf
+    xref = it.xobj["__xref__"]
+    info = doc.extract_image(xref) or {}
+    smask = info.get("smask") or 0
+    ext = info.get("ext")
+    if ext in ("jpeg", "jpg", "png") and not smask and info.get("colorspace") in (1, 3) \
+            and it.xobj.get("Mask") is None and it.xobj.get("Decode") is None:
+        data, ext = info["image"], "jpg" if ext in ("jpeg", "jpg") else "png"
+    else:
+        pix = pymupdf.Pixmap(doc, xref)
+        if pix.colorspace is None or pix.colorspace.n not in (1, 3):
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        mask = smask or (it.xobj["Mask"].num if hasattr(it.xobj.get("Mask"), "num") else 0)
+        if mask:
+            m = pymupdf.Pixmap(doc, mask)
+            if (m.width, m.height) != (pix.width, pix.height):
+                raise ValueError("mask size differs from image")
+            if pix.alpha:
+                pix = pymupdf.Pixmap(pix, 0)
+            pix = pymupdf.Pixmap(pix, m)
+        data, ext = pix.tobytes("png"), "png"
+    m = it.ctm
+    p00, p10, p01 = apply(m, 0, 1), apply(m, 1, 1), apply(m, 0, 0)   # image top-left etc.
+    ax, ay = p10[0] - p00[0], p10[1] - p00[1]          # along the image's rows
+    bx, by = p01[0] - p00[0], p01[1] - p00[1]          # down its columns
+    w, h = math.hypot(ax, ay), math.hypot(bx, by)
+    flip = ax * by - ay * bx < 0
+    rot = math.degrees(math.atan2(-ay, -ax) if flip else math.atan2(ay, ax)) % 360
+    cx, cy = apply(m, 0.5, 0.5)
+    return data, ext, (cx, cy), (w, h), rot, flip
 
 
 def set_xobject(doc, owner, name, xref):
@@ -1609,12 +1946,13 @@ def shapes_for(it):
     return out
 
 
-def add_vector_shapes(slide, plan, k, after=None, group=True):
+def add_vector_shapes(slide, plan, k, after=None, group=True, items=None):
     """Add the plan's shapes to the slide, directly above `after`.
 
     k: slide points per PDF point.  `after` is the background picture's
     shape (default: the shape named "Slide graphics", else the back of the
-    z-order).  Shapes keep PDF painting order; shapes whose bounding boxes
+    z-order).  items: the converted items to add (default: all of the
+    plan's).  Shapes keep PDF painting order; shapes whose bounding boxes
     touch (within CLUSTER_GAP pt) form one group, so a whole diagram or plot
     moves as one.  Returns the number of native shapes added.
     """
@@ -1622,14 +1960,23 @@ def add_vector_shapes(slide, plan, k, after=None, group=True):
     if after is None:
         after = next((s for s in slide.shapes if s.name == "Slide graphics"), None)
     anchor = after._element if after is not None else tree[1]   # after grpSpPr
+    return insert_shapes(tree, anchor, plan.converted if items is None else items, k,
+                         group)[0]
+
+
+def insert_shapes(tree, anchor, items, k, group=True, gnum=None):
+    """Insert native shapes for converted `items` into the slide's shape tree
+    `tree`, right after element `anchor`, in painting order.  gnum: a
+    one-element list numbering the "Graphic N" groups across calls.
+    Returns (shapes added, last element inserted or anchor)."""
     ids = [int(v) for v in tree.xpath(".//p:cNvPr/@id")] or [1]
     next_id = [max(ids) + 1]
+    gnum = [0] if gnum is None else gnum
 
     def new_id():
         next_id[0] += 1
         return next_id[0] - 1
 
-    items = plan.converted
     shapes = [shapes_for(it) for it in items]
     # clusters by bbox proximity (union-find)
     n = len(items)
@@ -1656,7 +2003,6 @@ def add_vector_shapes(slide, plan, k, after=None, group=True):
         clusters.setdefault(find(i), []).append(i)
     count = 0
     pos = anchor
-    gnum = 0
     for root in sorted(clusters, key=lambda r: min(clusters[r])):
         members = sorted(clusters[root])
         els = []
@@ -1675,15 +2021,15 @@ def add_vector_shapes(slide, plan, k, after=None, group=True):
         if not els:
             continue
         if group and len(els) > 1:
-            gnum += 1
-            g = group_el(els, new_id(), f"Graphic {gnum}")
+            gnum[0] += 1
+            g = group_el(els, new_id(), f"Graphic {gnum[0]}")
             pos.addnext(g)
             pos = g
         else:
             for el, _ in els:
                 pos.addnext(el)
                 pos = el
-    return count
+    return count, pos
 
 
 def arrow_run(items, members, a):

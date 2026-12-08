@@ -35,8 +35,14 @@ Every PDF page becomes one slide:
 - **Optional native shapes** (`--shapes`). Diagram and plot paths (boxes,
   arrows, lines, bars, heatmap cells, legends) become native, editable
   PowerPoint shapes, grouped per figure. Anything that cannot be reproduced
-  exactly (shadings, soft shadows, images, strokes cut by a clip) stays in
-  the picture underneath, so fidelity does not drop.
+  exactly (shadings, soft shadows, strokes cut by a clip) becomes a small
+  cropped vector picture at its exact place in the stacking order, between
+  the shapes painted before and after it, so fidelity does not drop and each
+  shadow or gradient can be moved or deleted on its own. Raster images become
+  ordinary pictures with their original pixels (rotation, mirroring and
+  transparency kept). A page-filling base colour becomes the slide
+  background; there is no full-slide picture unless something really paints
+  the whole page. The converter lists, per slide, every picture left and why.
 - **Vector text** (`--text vector`). Keeps all text as exact outlines inside
   the picture, for a pixel-faithful but non-editable deck.
 
@@ -103,9 +109,14 @@ from beamerpoint.svg import page_to_svg        # PDF page -> SVG with real gradi
 
 ## How it works
 
-1. A copy of the PDF has all glyphs removed (display-math operators are kept)
-   and, with `--shapes`, the convertible paths stripped (`shapes.py`).
-2. `svg.py` exports each page as SVG. A small PDF content-stream interpreter
+1. A copy of the PDF has all glyphs removed (display-math operators are kept).
+   With `--shapes`, `shapes.py` interprets each page's painting operations,
+   decides which become native shapes, and splits the page into stacking
+   layers (native shapes, pictures of what is kept, raster images); each
+   picture layer becomes a copy of the page that paints only its own
+   operations.
+2. `svg.py` exports each page (or picture layer, cropped to what it paints)
+   as SVG. A small PDF content-stream interpreter
    first replaces axial/radial shadings with marker fills that become SVG
    gradients in the shading's own coordinates, and cuts soft-masked content
    into cropped raster islands. MuPDF writes the SVG; it is then compacted.

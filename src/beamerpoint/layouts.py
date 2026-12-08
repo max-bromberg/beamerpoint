@@ -27,9 +27,13 @@ text box on the layout; a slide number in the footline becomes the slide's
 slide-number placeholder.
 
 The layouts themselves are built by cloning the default template's "Title
-and Content" layout part: the chrome becomes native shapes (shapes.py) over
-a picture of whatever cannot be a native shape, and the title/body
-placeholders are moved to where Beamer puts the frame title and body.
+and Content" layout part (python-pptx cannot add layouts). Their chrome is
+built from the layout's chrome page exactly like slide graphics in --shapes
+mode (convert.layered_graphics: shapes.plan_layers + add_layers), in both
+modes: native shapes, the background canvas as the layout background, and
+cropped pictures only for what cannot be a native shape (shadings, soft
+masks). The title/body/footer/slide-number placeholders are moved to where
+Beamer puts the frame title, body and footline.
 """
 import copy
 import re
@@ -455,50 +459,6 @@ def set_text_style(sp, size=None, face=None, bold=None, color=None, align=None,
     if face:
         etree.SubElement(rpr, qn("a:latin"), typeface=face)
         etree.SubElement(rpr, qn("a:cs"), typeface=face)
-
-
-def background_fill(vplan, page_rect):
-    """If the layout's chrome starts with an opaque fill of the whole page
-    (Beamer's background canvas), take it out of the shapes and return its
-    colour: it becomes the layout's background."""
-    conv = vplan.converted
-    first = next((it for it in vplan.items if it.why != "empty" or it.convert), None)
-    if (first is None or not first.convert or first.do_stroke or first.ca < 0.999
-            or first.fill_rgb is None or len(first.subpaths) != 1
-            or not vs.is_axis_rect(first.subpaths[0]) or first.clips
-            and not all(c["rect"] for c in first.clips)):
-        return None
-    r = page_rect
-    if not vs.inside((r.x0, r.y0, r.x1, r.y1), first.bbox, 0.05):
-        return None
-    conv.remove(first)
-    return first.fill_rgb
-
-
-def set_background(layout, rgb):
-    csld = layout._element.find(qn("p:cSld"))
-    for old in csld.findall(qn("p:bg")):
-        csld.remove(old)
-    bg = etree.Element(qn("p:bg"))
-    bgpr = etree.SubElement(bg, qn("p:bgPr"))
-    fill = etree.SubElement(bgpr, qn("a:solidFill"))
-    etree.SubElement(fill, qn("a:srgbClr"),
-                     val="".join(f"{max(0, min(255, round(c * 255))):02X}" for c in rgb))
-    etree.SubElement(bgpr, qn("a:effectLst"))
-    csld.insert(0, bg)
-
-
-def add_layout_picture(layout, png_path, svg_bytes, w, h, add_svg_blip):
-    from pptx.oxml.shapes.picture import CT_Picture
-    _, rid = layout.part.get_or_add_image_part(str(png_path))
-    tree = layout.shapes._spTree
-    sid = next_id(tree)
-    pic = CT_Picture.new_pic(sid, "Theme graphics", "Theme graphics (not editable as shapes)",
-                             rid, 0, 0, w, h)
-    tree.insert(2, pic)
-    if svg_bytes is not None:
-        add_svg_blip(pic, layout.part, svg_bytes)
-    return pic
 
 
 PH_KINDS = {"sldNum": ("Slide Number", "12"), "ftr": ("Footer", "11")}

@@ -12,6 +12,10 @@ Every PDF page becomes one slide with
     with the matching PowerPoint action (jump to slide, open URL, or
     next/previous/first/last/last-viewed slide);
   * optionally (shapes=True) diagrams and plots as native, editable shapes.
+    The slide is then a stack of layers in exact PDF painting order (see
+    add_layers): native shapes, cropped pictures of what could not be
+    converted, and raster images as plain pictures.  No full-slide picture
+    remains unless something really paints the whole page.
 
 check() verifies the result against the PDF: same characters per slide,
 same line breaks, every box on the slide, every link converted.
@@ -30,11 +34,12 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.opc.package import Part
-from pptx.opc.packuri import PackURI
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
 
-from .svg import pages_to_svg
+import io
+
+from .svg import layer_pictures, pages_to_svg
 
 SLIDE_W = 12192000            # 13.333 in, the PowerPoint 16:9 default
 FALLBACK_ZOOM = 3             # PNG fallback for SVG: 453 pt -> 1361 px
@@ -431,24 +436,12 @@ def wrap_width(group):
 
 
 # --------------------------------------------------------------- pptx output
-def add_svg_blip(pic_el, owner_part, svg_bytes):
-    """Attach an SVG version to a picture (PowerPoint's svgBlip extension)."""
-    package = owner_part.package
-    part = Part(package.next_partname("/ppt/media/graphics%d.svg"), "image/svg+xml",
-                package, svg_bytes)
-    rid = owner_part.relate_to(part, RT.IMAGE)
-    blip = pic_el.find(".//" + qn("a:blip"))
-    ext = etree.SubElement(etree.SubElement(blip, qn("a:extLst")), qn("a:ext"), uri=SVG_EXT)
-    etree.SubElement(ext, f"{{{SVG_NS}}}svgBlip",
-                     nsmap={"asvg": SVG_NS}).set(qn("r:embed"), rid)
-
-
 def add_background(slide, png_path, svg_bytes, idx, w, h, descr):
     pic = slide.shapes.add_picture(str(png_path), 0, 0, w, h)
     pic.name = "Slide graphics"
     pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPr")).set("descr", descr)
     if svg_bytes is not None:
-        add_svg_blip(pic._element, slide.part, svg_bytes)
+        _attach_svg(slide, pic, svg_bytes)
     # Lock it so clicks and drags while editing text do not move it.
     nv = pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPicPr"))
     locks = nv.find(qn("a:picLocks"))
@@ -694,42 +687,167 @@ def run_style(st):
     return (round(st["size"] * 2) / 2, st["face"], st["bold"], st["color"])
 
 
-def build_layouts(prs, plan, k, pw, ph, tmp, raster, slide_w, slide_h):
-    """One slide layout per chrome set: native shapes for every path shapes.py
-    can reproduce exactly, a picture (SVG + PNG) for the rest, theme text
-    boxes; plus a plain layout without chrome. Returns the plain layout."""
-    from . import layouts as lay
+def layered_graphics(doc, pages, k, raster=False):
+    """Graphics as in --shapes mode (glyph outlines; stacking layers of native
+    shapes, cropped pictures and images) for slides or slide layouts.
+    pages: [(host, page number in doc)]. Returns [(native shapes, leftovers)]."""
     from . import shapes as vs
-    stats = []
+    from .glyphs import add_glyph_shapes, glyph_runs
+    glyphs = {}
+    for host_, pno in pages:
+        p = doc[pno]
+        if p.get_text("text").strip():
+            glyphs[pno] = glyph_runs(p)
+            p.add_redact_annot(p.rect)
+            p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                               graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                               text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    plans = [vs.plan_layers(doc[pno]) for _, pno in pages]
+    for plan in plans:
+        vs.isolate_layers(plan)
+    lpages = [L.page for plan in plans for L in plan.layers if L.kind == "picture"]
+    pictures = dict(zip(lpages, layer_pictures(
+        doc, lpages, zoom=RASTER_ZOOM if raster else FALLBACK_ZOOM, vector=not raster)))
+    out = []
+    for (host_, pno), plan in zip(pages, plans):
+        out.append(add_layers(host_, plan, pictures, k))
+        if glyphs.get(pno):
+            add_glyph_shapes(host_, glyphs[pno], k)
+    return out
+
+
+def build_layouts(prs, plan, k, raster):
+    """One slide layout per chrome set, its chrome built exactly like slide
+    graphics in --shapes mode (native shapes, cropped pictures only for what
+    cannot be a shape, the background canvas as the layout background), plus
+    theme text boxes. Also a plain layout without chrome; returns it."""
+    from . import layouts as lay
+    hosts = []
     for L in plan.layouts:
-        layout = lay.new_layout(prs, L.name)
-        L.slide_layout = layout
-        page = plan.chrome_doc[L.rep]
-        vplan = vs.strip_vectors(page)
-        left = [it for it in vplan.items if not it.convert and it.why != "empty"]
-        pic = None
-        if left:                                  # what cannot be a native shape
-            png = tmp / f"layout-{L.rep + 1:03d}.png"
-            zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
-            page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True).save(png)
-            svg = None if raster else pages_to_svg(plan.chrome_doc, pages=[L.rep],
-                                                   workers=1)[0]
-            pic = lay.add_layout_picture(layout, png, svg, slide_w, slide_h, add_svg_blip)
-        bg = lay.background_fill(vplan, page.rect)
-        if bg is not None:                        # background canvas
-            lay.set_background(layout, bg)
-        tree = layout.shapes._spTree
-        anchor = pic if pic is not None else tree[1]
-        n_shapes = vs.add_vector_shapes(layout, vplan, k,
-                                        after=type("A", (), {"_element": anchor})())
+        L.slide_layout = lay.new_layout(prs, L.name)
+        hosts.append((L.slide_layout, L.rep))
+    results = layered_graphics(plan.chrome_doc, hosts, k, raster) if hosts else []
+    for L, (nshapes, leftovers) in zip(plan.layouts, results):
+        host = lay._Host(L.slide_layout)
         groups = group_paragraphs(L.text_lines, L.balls) if L.text_lines else []
-        host = lay._Host(layout)
         for g in groups:
             place_group(host, g, k)
-        L.stats = dict(items=len(L.keys), shapes=n_shapes,
-                       picture=Counter(it.why for it in left), text=len(L.text_lines))
-        stats.append(L.stats)
+        L.stats = dict(items=len(L.keys), shapes=nshapes, text=len(L.text_lines),
+                       pictures=[l["reasons"] for l in leftovers])
     return lay.new_layout(prs, "Beamer plain")
+
+
+# ------------------------------------------------------- layered (--shapes)
+def _lock(pic):
+    nv = pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPicPr"))
+    locks = nv.find(qn("a:picLocks"))
+    if locks is None:
+        locks = etree.SubElement(nv, qn("a:picLocks"))
+    for key in ("noGrp", "noMove", "noResize"):
+        locks.set(key, "1")
+
+
+def _add_picture(host, image, x, y, cx, cy):
+    """host.shapes.add_picture for slides and slide layouts alike (python-pptx
+    cannot add pictures to layouts)."""
+    from pptx.oxml.shapes.picture import CT_Picture
+    from pptx.shapes.picture import Picture
+    _, rid = host.part.get_or_add_image_part(image)
+    tree = host.shapes._spTree
+    sid = max([int(v) for v in tree.xpath(".//p:cNvPr/@id")] or [1]) + 1
+    el = CT_Picture.new_pic(sid, f"Picture {sid}", "", rid, x, y, cx, cy)
+    tree.append(el)
+    return Picture(el, host.shapes)
+
+
+def _attach_svg(slide, pic, svg_bytes):
+    """Add an SVG version to a picture (PowerPoint shows it, others the PNG)."""
+    pkg = slide.part.package
+    part = Part(pkg.next_image_partname("svg"), "image/svg+xml", pkg, svg_bytes)
+    rid = slide.part.relate_to(part, RT.IMAGE)
+    blip = pic._element.find(".//" + qn("a:blip"))
+    ext = etree.SubElement(etree.SubElement(blip, qn("a:extLst")), qn("a:ext"), uri=SVG_EXT)
+    etree.SubElement(ext, f"{{{SVG_NS}}}svgBlip", nsmap={"asvg": SVG_NS}).set(qn("r:embed"), rid)
+
+
+def layer_name(reasons, chrome=False):
+    """Shape name for a picture of kept items, from their reasons."""
+    text = " ".join(reasons)
+    if chrome:
+        return "Theme graphics"
+    if "raster image" in text:
+        return "Image"
+    if "soft mask" in text:
+        return "Soft shadow"
+    if "shading" in text:
+        return "Gradient"
+    if reasons and all(r == "text" for r in reasons):
+        return "Math symbol"
+    return "Graphics"
+
+
+def add_layers(slide, plan, pictures, k):
+    """Build the slide's graphics from a shapes.plan_layers() plan, bottom up.
+
+    pictures: {isolated page number: (rect, svg, png) or None} from
+    svg.layer_pictures.  Native shapes, cropped pictures and native images
+    are inserted at the back of the slide in the plan's layer order, so text
+    boxes and link hotspots added later stay on top.  Returns (number of
+    native shapes, leftovers): one dict(kind, name, reasons, bbox) per
+    picture, i.e. everything that is not a native shape.
+    """
+    from . import shapes as vs
+    tree = slide.shapes._spTree
+    pos = tree[1]                               # grpSpPr: insert above it = bottom
+    emu = lambda v: Emu(int(round(v * k * 12700)))
+    W, H = plan.page_rect.width, plan.page_rect.height
+    gnum, count, leftovers = [0], 0, []
+    if plan.background is not None:             # the page's opaque base fill
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = RGBColor(
+            *(max(0, min(255, round(c * 255))) for c in plan.background))
+    for L in plan.layers:
+        if L.kind == "shapes":
+            n, pos = vs.insert_shapes(tree, pos, L.items, k, gnum=gnum)
+            count += n
+            continue
+        reasons = L.reasons()
+        name = layer_name(reasons, L.chrome)
+        if L.kind == "image":
+            it = L.items[0]
+            data, ext, (cx, cy), (w, h), rot, flip = vs.image_picture(it, plan.doc)
+            pic = _add_picture(slide, io.BytesIO(data), emu(cx - w / 2), emu(cy - h / 2),
+                               emu(w), emu(h))
+            if abs(rot) > 1e-3 and abs(rot - 360) > 1e-3:
+                pic.rotation = rot
+            if flip:
+                pic._element.spPr.find(qn("a:xfrm")).set("flipH", "1")
+            if it.ca < 0.999:
+                etree.SubElement(pic._element.find(".//" + qn("a:blip")), qn("a:alphaModFix"),
+                                 amt=str(int(round(it.ca * 100000))))
+            box = L.bbox
+        else:
+            found = pictures.get(L.page)
+            if found is None:
+                continue                        # paints nothing
+            box, svg_bytes, png = found
+            x0, y0, x1, y1 = box
+            pic = _add_picture(slide, io.BytesIO(png), emu(x0), emu(y0),
+                               emu(x1) - emu(x0), emu(y1) - emu(y0))
+            if svg_bytes is not None:
+                _attach_svg(slide, pic, svg_bytes)
+            if (x1 - x0) * (y1 - y0) > 0.9 * W * H:
+                _lock(pic)                      # a backdrop: not moved by accident
+        pic.name = name
+        pic._element.find(qn("p:nvPicPr")).find(qn("p:cNvPr")).set(
+            "descr", "Raster image from the PDF (original pixels)" if L.kind == "image"
+            else "Not converted to shapes: " + ", ".join(
+                f"{r} ({c})" if c > 1 else r for r, c in reasons.items()))
+        tree.remove(pic._element)
+        pos.addnext(pic._element)
+        pos = pic._element
+        leftovers.append(dict(kind=L.kind, name=name, reasons=reasons, bbox=box))
+    return count, leftovers
 
 
 def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
@@ -748,8 +866,6 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             p.delete_link(l)
         if text == "native":                    # delete all glyphs ...
             strip_text(p)                       # ... except display-math symbols
-    if shapes and text != "native":
-        raise ValueError("--shapes needs --text native")
     chrome = None
     if layouts:                                 # theme chrome -> slide layouts
         from . import layouts as lay
@@ -766,7 +882,6 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             L.balls = page_lines[L.rep][1]
     if shapes:
         from . import shapes as vs
-        repeated = vs.repeated_paths(bare)      # theme chrome stays in the picture
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = slide_w, slide_h
@@ -777,7 +892,7 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
 
     tmp = Path(workdir or tempfile.mkdtemp())
     if chrome is not None:
-        plain = build_layouts(prs, chrome, k, pw, ph, tmp, raster, slide_w, slide_h)
+        plain = build_layouts(prs, chrome, k, raster)
         page_layout = [L.slide_layout if L else plain for L in chrome.page_layout]
     else:
         page_layout = [prs.slide_layouts[5]] * len(doc)       # "Title Only"
@@ -789,25 +904,50 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
     layout_info = {}
     descr = ("Slide graphics: theme, diagrams and plots" if text == "native"
              else "Slide content as vector graphics")
-    # Graphics layer: strip what becomes native shapes, then export each page
-    # as SVG with exact gradients (see svg.py).
-    plans = ([vs.strip_vectors(p, repeated) for p in bare] if shapes
-             else [None] * len(doc))
-    svgs = [None] * len(doc) if raster else pages_to_svg(bare)
+    # Text still in the graphics layer (display-math operators; all text with
+    # text="vector") becomes native glyph-outline shapes in shapes mode. It is
+    # taken out first, so leftover text never blocks or splits path layers.
+    glyphs = [None] * len(doc)
+    if shapes:
+        from .glyphs import glyph_runs
+        for i, p in enumerate(bare):
+            if p.get_text("text").strip():
+                glyphs[i] = glyph_runs(p)
+                p.add_redact_annot(p.rect)
+                p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                   graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    if shapes:
+        repeated = vs.repeated_paths(bare)      # theme chrome gets its own layers
+        # Stacking layers: native shapes and cropped pictures in painting order.
+        plans = [vs.plan_layers(bare[n], repeated) for n in range(len(doc))]
+        for plan in plans:
+            vs.isolate_layers(plan)             # appends one page per picture layer
+        lpages = [L.page for plan in plans for L in plan.layers if L.kind == "picture"]
+        pictures = dict(zip(lpages, layer_pictures(
+            bare, lpages, zoom=RASTER_ZOOM if raster else FALLBACK_ZOOM, vector=not raster)))
+    else:
+        # One full-slide picture per page, as SVG with exact gradients (svg.py).
+        plans = [None] * len(doc)
+        svgs = [None] * len(doc) if raster else pages_to_svg(bare)
     for n, page in enumerate(doc):
         if abs(page.rect.width / page.rect.height - pw / ph) > 0.01:
             print(f"warning: page {n + 1} has a different size; it is scaled to fit")
         kp = (slide_w / 12700) / page.rect.width
         slide = slides[n]
         plan = plans[n]
-        png = tmp / f"bg-{n + 1:03d}.png"
-        zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
-        on_layout = chrome is not None and chrome.page_layout[n] is not None
-        bare[n].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=on_layout).save(png)
-        svg_bytes = svgs[n]
-        add_background(slide, png, svg_bytes, n + 1, slide_w, slide_h, descr)
-        if plan is not None:                    # native shapes over the picture
-            vs.add_vector_shapes(slide, plan, kp)
+        leftovers = None
+        if plan is not None:
+            nshapes, leftovers = add_layers(slide, plan, pictures, kp)
+        else:
+            png = tmp / f"bg-{n + 1:03d}.png"
+            zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
+            on_layout = chrome is not None and chrome.page_layout[n] is not None
+            bare[n].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=on_layout).save(png)
+            add_background(slide, png, svgs[n], n + 1, slide_w, slide_h, descr)
+        if glyphs[n]:                           # glyph outlines above graphics
+            from .glyphs import add_glyph_shapes
+            add_glyph_shapes(slide, glyphs[n], kp)
 
         hotspots = []
         if links:
@@ -822,7 +962,7 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
         if text == "vector":
             slide.shapes.title._element.getparent().remove(slide.shapes.title._element)
             report.append(dict(page=page, lines=[], shapes=[], links=hotspots,
-                               pdf_links=page_links(page)))
+                               pdf_links=page_links(page), leftovers=leftovers))
             continue
 
         lines, balls = page_lines[n]
@@ -868,7 +1008,9 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             tree.remove(el)
             tree.append(el)
         report.append(dict(page=page, lines=lines, shapes=boxes, links=hotspots,
-                           pdf_links=page_links(page)))
+                           pdf_links=page_links(page), leftovers=leftovers,
+                           native_shapes=nshapes if plan is not None else 0,
+                           fallback=plan.fallback if plan is not None else None))
 
     if chrome is not None:
         made = [L.slide_layout for L in chrome.layouts] + [plain]
