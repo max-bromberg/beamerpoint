@@ -807,11 +807,8 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             p.delete_link(l)
         if text == "native":                    # delete all glyphs ...
             strip_text(p)                       # ... except display-math symbols
-    if shapes and text != "native":
-        raise ValueError("--shapes needs --text native")
     if shapes:
         from . import shapes as vs
-        repeated = vs.repeated_paths(bare)      # theme chrome stays in the picture
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = slide_w, slide_h
@@ -825,7 +822,21 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
     slides = [prs.slides.add_slide(layout) for _ in doc]
     descr = ("Slide graphics: theme, diagrams and plots" if text == "native"
              else "Slide content as vector graphics")
+    # Text still in the graphics layer (display-math operators; all text with
+    # text="vector") becomes native glyph-outline shapes in shapes mode. It is
+    # taken out first, so leftover text never blocks or splits path layers.
+    glyphs = [None] * len(doc)
     if shapes:
+        from .glyphs import glyph_runs
+        for i, p in enumerate(bare):
+            if p.get_text("text").strip():
+                glyphs[i] = glyph_runs(p)
+                p.add_redact_annot(p.rect)
+                p.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                   graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    if shapes:
+        repeated = vs.repeated_paths(bare)      # theme chrome gets its own layers
         # Stacking layers: native shapes and cropped pictures in painting order.
         plans = [vs.plan_layers(bare[n], repeated) for n in range(len(doc))]
         for plan in plans:
@@ -851,6 +862,9 @@ def convert(src, dst, text="native", raster=False, links=True, breaks="pdf",
             zoom = RASTER_ZOOM if raster else FALLBACK_ZOOM
             bare[n].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).save(png)
             add_background(slide, png, svgs[n], n + 1, slide_w, slide_h, descr)
+        if glyphs[n]:                           # glyph outlines above graphics
+            from .glyphs import add_glyph_shapes
+            add_glyph_shapes(slide, glyphs[n], kp)
 
         hotspots = []
         if links:
