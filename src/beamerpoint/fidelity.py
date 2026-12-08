@@ -26,7 +26,8 @@ rendered characters. Per slide this reports:
             ppaction://hlinkshowjump?jump=... for Named actions); PPTX links
             without a PDF link are reported too. Named actions PowerPoint
             lacks (Find, GoForward, GoToPage, FullScreen) are not reported
-  graphics  slides without an SVG graphics layer (svgBlip extension)
+  graphics  slides with vector graphics pictures that lack an SVG version
+            (svgBlip extension); raster images from the PDF are exempt
 
 Matching is on character streams with whitespace, hyphens and soft hyphens
 removed (so re-wrapping, joined hyphenation and TeX's missing spaces do not
@@ -503,7 +504,11 @@ def compare_links(src_pdf, pptx_path):
     plinks = pptx_links(prs)
     svg_slides = 0
     for n, (page, slide, plist) in enumerate(zip(doc, prs.slides, plinks), start=1):
-        if any(e.get("uri") == SVG_EXT for e in slide._element.iter(qn("a:ext"))):
+        # every picture except raster images taken from the PDF needs an SVG
+        # (with --shapes a slide may need no picture at all)
+        if all(any(e.get("uri") == SVG_EXT for e in pic.iter(qn("a:ext")))
+               or (pic.find(".//" + qn("p:cNvPr")).get("descr") or "").startswith("Raster image")
+               for pic in slide._element.iter(qn("p:pic"))):
             svg_slides += 1
         k = prs.slide_width / page.rect.width               # pt -> EMU
         claimed = set()
@@ -540,7 +545,7 @@ def compare_links(src_pdf, pptx_path):
                                 f"({_short(pl['text'], 25)})")
     if svg_slides < len(prs.slides):
         problems.append(f"graphics: {len(prs.slides) - svg_slides} of {len(prs.slides)} "
-                        "slides have no SVG graphics layer")
+                        "slides have graphics without an SVG version")
     return problems
 
 

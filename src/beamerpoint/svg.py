@@ -2,6 +2,12 @@
 
     page_to_svg(pdf, page_index, **options) -> bytes
     pages_to_svg(pdf, pages=None, workers=None, **options) -> list[bytes]
+    layer_pictures(pdf, pages, zoom=3, ...) -> list[(rect, svg, png) | None]
+    crop_svg(svg, rect) -> bytes
+
+`layer_pictures` is for pages that paint only part of a slide (the stacking
+layers of shapes.isolate_layers): each page becomes an SVG and an RGBA PNG
+fallback, both cropped to the area the page actually paints.
 
 `pdf` is a path, the PDF as bytes, or an open pymupdf.Document.
 
@@ -1538,6 +1544,82 @@ def pages_to_svg(pdf, pages=None, workers=None, masks="raster", dpi=300, stats=N
     if stats is not None:
         stats.extend(results[p][1] for p in pages)
     return [results[p][0] for p in pages]
+
+
+def crop_svg(svg, rect):
+    """Crop an SVG of a page to rect (x0, y0, x1, y1) in PDF points: the
+    viewBox and size become the rect's; nothing else changes."""
+    parser = etree.XMLParser(huge_tree=True, remove_blank_text=True)
+    root = etree.fromstring(svg, parser)
+    x0, y0, x1, y1 = rect
+    root.set("width", f"{_num(x1 - x0, 4)}pt")
+    root.set("height", f"{_num(y1 - y0, 4)}pt")
+    root.set("viewBox", f"{_num(x0, 4)} {_num(y0, 4)} {_num(x1 - x0, 4)} {_num(y1 - y0, 4)}")
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+
+
+def _painted(page, zoom):
+    """(rect in pt, cropped RGBA PNG) of what a page paints, or None."""
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True, annots=False)
+    im = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+    box = im.getchannel("A").getbbox()
+    if box is None:
+        return None
+    x0, y0 = max(0, box[0] - 1), max(0, box[1] - 1)          # 1 px margin
+    x1, y1 = min(im.width, box[2] + 1), min(im.height, box[3] + 1)
+    buf = io.BytesIO()
+    im.crop((x0, y0, x1, y1)).save(buf, "PNG", optimize=True)
+    sx, sy = page.rect.width / pix.width, page.rect.height / pix.height
+    return (x0 * sx, y0 * sy, x1 * sx, y1 * sy), buf.getvalue()
+
+
+def _layer_worker(args):
+    src, pages, zoom, vector, masks, dpi = args
+    doc = _open(src)
+    out = []
+    for p in pages:
+        found = _painted(doc[p], zoom)
+        if found is None:
+            out.append((p, None))
+            continue
+        rect, png = found
+        svg = crop_svg(_convert_safe(doc, p, masks, dpi, {}), rect) if vector else None
+        out.append((p, (rect, svg, png)))
+    doc.close()
+    return out
+
+
+def layer_pictures(pdf, pages, zoom=3, vector=True, workers=None, masks="raster", dpi=300):
+    """Cropped pictures of pages that paint only part of the page.
+
+    For each page: None if it paints nothing, else (rect, svg, png).  rect
+    (x0, y0, x1, y1, PDF points) is the painted area from a transparent
+    render at `zoom` with a one-pixel margin; png is that render cropped to
+    rect (RGBA, the fallback for viewers without SVG); svg is the page as by
+    page_to_svg (exact gradients, raster islands only for soft masks) with
+    its viewBox cropped to rect, or None if vector=False.  Runs in parallel.
+    """
+    if isinstance(pdf, pymupdf.Document):
+        src = pdf.tobytes()
+    elif isinstance(pdf, (bytes, bytearray)):
+        src = bytes(pdf)
+    else:
+        src = str(pdf)
+    pages = list(pages)
+    if not pages:
+        return []
+    workers = workers or min(len(pages), os.cpu_count() or 1, 16)
+    chunks = [pages[i::workers] for i in range(workers)]
+    jobs = [(src, c, zoom, vector, masks, dpi) for c in chunks if c]
+    results = {}
+    if len(jobs) <= 1:
+        parts = [_layer_worker(j) for j in jobs]
+    else:
+        with ProcessPoolExecutor(len(jobs)) as ex:
+            parts = list(ex.map(_layer_worker, jobs))
+    for part in parts:
+        results.update(part)
+    return [results[p] for p in pages]
 
 
 def _page_list(spec, n):
